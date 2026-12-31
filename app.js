@@ -4,10 +4,10 @@
   var e = React.createElement;
 
   var NAV_ITEMS = [
-    { to: "/", label: "Quote", framePath: "public/legacy/quote/index.html", title: "Quote Tool" },
+    { to: "/", label: "Quote", framePath: "public/legacy/quote/index.html?v=20261231", title: "Quote Tool" },
     { to: "/itinerary", label: "Itinerary", framePath: "public/legacy/itinerary_planner/index.html", title: "Itinerary" },
     { to: "/hotel-maker", label: "Hotel Maker", framePath: "public/legacy/hotel_maker/index.html", title: "Hotel Maker" },
-    { to: "/gds-parser", label: "GDS Parser", framePath: "public/legacy/gds_parser/gds_parser.html", title: "GDS Parser" },
+    { to: "/gds-parser", label: "GDS Parser", framePath: "public/legacy/gds_parser/gds_parser.html?v=20261231", title: "GDS Parser" },
     { to: "/manual", label: "Manual", framePath: "public/legacy/manual/index.html", title: "Manual" },
     { to: "/itinerary-legacy", label: "Itinerary Legacy", framePath: "public/legacy/itinerary_planner/index.html", title: "Itinerary Legacy" },
     { to: "/hotel-maker-legacy", label: "Hotel Legacy", framePath: "public/legacy/hotel_maker/index.html", title: "Hotel Legacy" }

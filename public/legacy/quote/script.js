@@ -3302,10 +3302,10 @@ async function getSaveDataBlob() {
         const scriptText = await scriptResponse.text();
         const styleTag = document.createElement('style');
         styleTag.textContent = styleText;
-        doc.head.querySelector('link[href="style.css"]')?.replaceWith(styleTag);
+        doc.head.querySelector('link[href^="style.css"]')?.replaceWith(styleTag);
         const scriptTag = document.createElement('script');
         scriptTag.textContent = scriptText;
-        doc.body.querySelector('script[src="script.js"]')?.replaceWith(scriptTag);
+        doc.body.querySelector('script[src^="script.js"]')?.replaceWith(scriptTag);
         const dataScriptTag = doc.getElementById('restored-data');
         if (dataScriptTag) { dataScriptTag.textContent = JSON.stringify(allData); }
         return new Blob([doc.documentElement.outerHTML], { type: 'text/html' });
