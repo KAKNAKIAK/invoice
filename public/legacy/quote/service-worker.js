@@ -1,7 +1,7 @@
 // service-worker.js ('Network First' 전략 적용)
 
 // 캐시 이름은 그대로 유지하거나, 큰 구조 변경 시 버전을 올릴 수 있습니다.
-const CACHE_NAME = 'quote-calculator-cache-v8';
+const CACHE_NAME = 'quote-calculator-cache-v9';
 
 // public/legacy/quote 기준 실제 존재하는 앱 쉘 파일만 캐시
 const FILES_TO_CACHE = [
