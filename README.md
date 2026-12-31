@@ -1,8 +1,11 @@
-# invoice_dev_work
+# 한원희 연구소 인보이스 (견적 계산기 2026)
 
-## Quick Links
-- Production URL: https://kaknakiak.github.io/invoice_dev/
-- Browser Title: Invoice Dev Workspace
+## 서비스 주소
+- **Web URL:** https://kaknakiak.github.io/invoice/index.html
+- **구성:** PC 데스크톱 실무용 여행사 견적·수익률 계산기 및 고객 제안서 HTML 코드 생성기
 
-## Local Path
-- `G:/.../invoice_dev_work`
+## 주요 기능
+- **다중 파일 탭 & 자동 임시저장:** 상단 다중 견적 탭, HTML 파일 저장(`F2`)/다른 이름 저장(`F3`)/불러오기(`F4`)/최근 파일(`Shift+Y`), 브라우저 `localStorage` 자동 임시저장·복구
+- **견적·마진 계산기:** 다중 견적 그룹, PNR 분할·접기 패널, 인원 구분·비용 항목 동적 추가, 사칙연산 수식 자동 계산(`=` 유무 모두 지원)
+- **제안서 모듈 & 인페이지 모달:** 요금 안내, 항공 스케줄(인페이지 GDS 파싱 모달 · 좌측 PNR 불러오기), 포함/불포함, 상세 일정표·호텔카드 메이커(인페이지 미리보기 모달 및 HTML 코드 복사), 내장 URL 단축기
+- **온라인 Firebase 템플릿 연동:** 메모, 포함/불포함, 관광지, 일정 템플릿, 호텔 세트 실시간 불러오기

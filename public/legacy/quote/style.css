@@ -209,6 +209,12 @@ body {
 /* 전체 합계 섹션의 라벨 텍스트 크기 조정 */
 .totals-summary-section {
     font-size: 0.625rem; /* 라벨 텍스트: 10px (한 포인트 더 작게) */
+    flex-wrap: wrap;
+    gap: 0.25rem 0.5rem;
+}
+
+.totals-summary-section > div {
+    white-space: nowrap;
 }
 
 /* 전체 합계 섹션의 숫자 값들 (보라색 부분) */
@@ -217,6 +223,7 @@ body {
 .totals-summary-section .totalProfitMargin {
     font-weight: bold;
     font-size: 0.75rem; /* 숫자: 12px 유지 */
+    white-space: nowrap;
 }
 
 /* Form Fields */
@@ -226,15 +233,15 @@ body {
 
 .form-field .input-field {
     width: 100%;
-    padding: 1rem 0.5rem 0.25rem;
+    padding: 1.25rem 0.6rem 0.35rem;
     border: 1px solid #d1d5db;
     border-radius: 0.25rem;
 }
 
 .form-field label {
     position: absolute;
-    top: 0.5rem;
-    left: 0.5rem;
+    top: 0.55rem;
+    left: 0.6rem;
     color: #6b7280; /* gray-500 */
     font-size: 0.875rem;
     transition: all 0.2s;
@@ -243,8 +250,8 @@ body {
 
 .form-field .input-field:focus + label,
 .form-field .input-field:not(:placeholder-shown) + label {
-    top: 0.125rem;
-    font-size: 0.75rem;
+    top: 0.15rem;
+    font-size: 0.72rem;
     color: #4f46e5; /* indigo-600 */
 }
 

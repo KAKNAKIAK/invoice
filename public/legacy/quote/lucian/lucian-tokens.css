@@ -1,0 +1,62 @@
+/* Lucian UX/UI Prompt theme tokens · MIT License (c) 2026 Seokwoooo · https://lucianlabs.dev/uxui-prompt/
+   Mapped to invoice app Indigo palette (#4f46e5). */
+:root {
+  --ux-page: #f3f4f6;
+  --ux-surface: #ffffff;
+  --ux-surface-2: #f3f4f6;
+  --ux-surface-3: #e5e7eb;
+  --ux-ink: #111827;
+  --ux-ink-2: #4b5563;
+  --ux-ink-3: #6b7280;
+  --ux-line: rgba(17, 24, 39, 0.1);
+  --ux-line-2: rgba(17, 24, 39, 0.18);
+  --ux-accent: #4f46e5;
+  --ux-accent-2: #6366f1;
+  --ux-accent-soft: rgba(79, 70, 229, 0.12);
+  --ux-accent-ink: #ffffff;
+  --ux-mint: #10b981;
+  --ux-warn: #d97706;
+  --ux-danger: #dc2626;
+  --ux-glass: rgba(255, 255, 255, 0.78);
+  --ux-glass-line: rgba(255, 255, 255, 0.9);
+  --ux-shadow: rgba(17, 24, 39, 0.14);
+  --ux-shadow-strong: rgba(17, 24, 39, 0.28);
+  --ux-grad: linear-gradient(120deg, #4f46e5, #6366f1 55%, #10b981);
+  --ux-ease: cubic-bezier(.2, .8, .2, 1);
+  --ux-spring: cubic-bezier(.34, 1.45, .64, 1);
+}
+
+.ux, .ux *, .ux *::before, .ux *::after {
+  box-sizing: border-box;
+}
+.ux {
+  font-family: inherit;
+  color: var(--ux-ink);
+  -webkit-font-smoothing: antialiased;
+  letter-spacing: -0.01em;
+  -webkit-tap-highlight-color: transparent;
+  word-break: keep-all;
+  overflow-wrap: break-word;
+}
+:where(.ux) :is(button, input, textarea, select) {
+  font: inherit;
+  color: inherit;
+}
+:where(.ux) button {
+  cursor: pointer;
+}
+.ux :focus-visible {
+  outline: 2px solid var(--ux-accent);
+  outline-offset: 2px;
+}
+.ux [hidden] {
+  display: none !important;
+}
+@media (prefers-reduced-motion: reduce) {
+  .ux, .ux *, .ux *::before, .ux *::after {
+    animation-duration: .001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: .001ms !important;
+    scroll-behavior: auto !important;
+  }
+}

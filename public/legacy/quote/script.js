@@ -2,9 +2,10 @@
 // =======================================================================
 // 1. 전역 변수 및 설정
 // =======================================================================
-let quoteGroupsData = {}; // 모든 견적 그룹의 데이터를 저장하는 핵심 객체 (현재 활성 세션과 동기화됨)
-let groupCounter = 0;
-let activeGroupId = null;
+// var로 선언해 local_bridge.js가 window.*로 현재 상태를 직접 읽을 수 있게 유지
+var quoteGroupsData = {}; // 모든 견적 그룹의 데이터를 저장하는 핵심 객체 (현재 활성 세션과 동기화됨)
+var groupCounter = 0;
+var activeGroupId = null;
 let currentFileHandle = null;
 
 const ROW_DEFINITIONS = [
@@ -28,6 +29,413 @@ const firebaseConfig = {
 const fbApp = firebase.initializeApp(firebaseConfig, 'memoApp');
 const db = firebase.firestore(fbApp);
 const DEFAULT_MEMO_TEXT = '지원어려울시 업셀링 요청';
+const AUTOSAVE_STORAGE_KEY = 'invoice_quote_autosave_v1';
+let autosaveTimerId = null;
+let isRestoringAutosave = false;
+let lastProcessedGdsTimestamp = 0;
+const shortUrlHistoryItems = [];
+
+function escapeHtml(value) {
+    return String(value ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
+function sanitizeUrl(rawUrl, fallback = '') {
+    const trimmed = String(rawUrl ?? '').trim();
+    if (!trimmed) return fallback;
+    if (/^(https?:\/\/|\/|\.\.?\/)/i.test(trimmed)) {
+        return trimmed;
+    }
+    return fallback;
+}
+
+function openHtmlPreviewModal(title, htmlDoc) {
+    let modal = document.getElementById('inPageHtmlPreviewModal');
+    if (modal) modal.remove();
+
+    modal = document.createElement('div');
+    modal.id = 'inPageHtmlPreviewModal';
+    modal.setAttribute('data-local-transient', 'true');
+    modal.className = 'fixed inset-0 bg-gray-900/60 flex items-center justify-center z-[1100] p-4';
+    modal.innerHTML = `
+        <div class="bg-white rounded-xl shadow-2xl w-full max-w-5xl flex flex-col overflow-hidden" style="height: min(86vh, 860px);">
+            <div class="flex items-center justify-between px-4 py-3 border-b bg-gray-50">
+                <h3 class="text-base font-bold text-gray-800">${escapeHtml(title || '미리보기')}</h3>
+                <div class="flex items-center gap-2">
+                    <button type="button" id="previewModalOpenTabBtn" class="btn btn-sm btn-outline bg-white"><i class="fas fa-external-link-alt mr-1"></i>새 탭에서 열기</button>
+                    <button type="button" id="previewModalCloseBtn" class="btn btn-sm btn-secondary">닫기 (ESC)</button>
+                </div>
+            </div>
+            <iframe id="previewModalIframe" title="${escapeHtml(title || '미리보기')}" sandbox="allow-scripts allow-popups allow-popups-to-escape-sandbox" class="w-full flex-1 border-0 bg-gray-100"></iframe>
+        </div>
+    `;
+    document.body.appendChild(modal);
+
+    const iframe = modal.querySelector('#previewModalIframe');
+    iframe.srcdoc = htmlDoc;
+
+    const closeModal = () => {
+        document.removeEventListener('keydown', onEsc);
+        modal.remove();
+    };
+    const onEsc = (e) => {
+        if (e.key === 'Escape') closeModal();
+    };
+    document.addEventListener('keydown', onEsc);
+    modal.addEventListener('click', (e) => {
+        if (e.target === modal) closeModal();
+    });
+    modal.querySelector('#previewModalCloseBtn').addEventListener('click', closeModal);
+    modal.querySelector('#previewModalOpenTabBtn').addEventListener('click', () => {
+        const blob = new Blob([htmlDoc], { type: 'text/html;charset=utf-8' });
+        const blobUrl = URL.createObjectURL(blob);
+        const win = window.open(blobUrl, '_blank', 'noopener');
+        if (!win) {
+            showToastMessage('브라우저에서 새 탭 열기가 차단되었습니다. 현재 창 미리보기를 이용해주세요.', true);
+            URL.revokeObjectURL(blobUrl);
+        } else {
+            setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
+        }
+    });
+}
+
+function shortenViaJsonp(targetUrl) {
+    return new Promise((resolve, reject) => {
+        const cbName = '__isgd_cb_' + Date.now() + '_' + Math.floor(Math.random() * 10000);
+        const script = document.createElement('script');
+        let settled = false;
+        const cleanup = () => {
+            try { delete window[cbName]; } catch (_) { window[cbName] = undefined; }
+            if (script.parentNode) script.parentNode.removeChild(script);
+        };
+        const timer = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            reject(new Error('단축 서버 응답 시간 초과'));
+        }, 8000);
+
+        window[cbName] = (data) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            cleanup();
+            if (data && data.shorturl) resolve(data.shorturl);
+            else reject(new Error((data && data.errormessage) || 'URL 단축 실패'));
+        };
+        script.onerror = () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            cleanup();
+            reject(new Error('URL 단축 서비스 연결 실패'));
+        };
+        script.src = `https://is.gd/create.php?format=json&callback=${encodeURIComponent(cbName)}&url=${encodeURIComponent(targetUrl)}`;
+        document.head.appendChild(script);
+    });
+}
+
+async function shortenUrlNative(rawUrl) {
+    let target = String(rawUrl || '').trim();
+    if (!target) throw new Error('단축할 URL을 입력해주세요.');
+    if (!/^https?:\/\//i.test(target)) {
+        target = 'https://' + target;
+    }
+    try {
+        new URL(target);
+    } catch (_) {
+        throw new Error('유효한 URL 형식이 아닙니다.');
+    }
+
+    const isLocalHost = window.location.hostname === '127.0.0.1' || window.location.hostname === 'localhost';
+    if (isLocalHost) {
+        try {
+            const resp = await fetch('/api/shorten-url', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ url: target })
+            });
+            if (resp.ok) {
+                const json = await resp.json();
+                if (json && json.ok && json.shortUrl) return json.shortUrl;
+            }
+        } catch (_) {}
+    }
+
+    return await shortenViaJsonp(target);
+}
+
+function renderShortUrlHistory() {
+    const listEl = document.getElementById('nativeShortUrlHistory');
+    if (!listEl) return;
+    listEl.innerHTML = shortUrlHistoryItems.map((item, idx) => `
+        <li class="flex items-center justify-between gap-2 py-1 px-2 bg-gray-50 rounded border border-gray-100">
+            <a href="${escapeHtml(sanitizeUrl(item.shortUrl, '#'))}" target="_blank" rel="noopener noreferrer" class="text-indigo-600 hover:underline truncate font-medium" title="${escapeHtml(item.longUrl)}">${escapeHtml(item.shortUrl)}</a>
+            <button type="button" data-short-idx="${idx}" class="native-short-history-copy text-gray-500 hover:text-indigo-600 whitespace-nowrap" title="복사"><i class="far fa-copy"></i></button>
+        </li>
+    `).join('');
+}
+
+function bindNativeUrlShortener() {
+    const box = document.getElementById('nativeUrlShortenerBox');
+    if (!box) return;
+    const input = document.getElementById('nativeShortUrlInput');
+    const btn = document.getElementById('nativeShortUrlBtn');
+    const resultWrap = document.getElementById('nativeShortUrlResultWrap');
+    const resultLink = document.getElementById('nativeShortUrlResultLink');
+    const copyBtn = document.getElementById('nativeShortUrlCopyBtn');
+    const historyEl = document.getElementById('nativeShortUrlHistory');
+
+    renderShortUrlHistory();
+
+    if (btn && !btn.__shortenerBound) {
+        btn.__shortenerBound = true;
+        const executeShorten = async () => {
+            const raw = (input?.value || '').trim();
+            if (!raw) {
+                showToastMessage('단축할 URL을 입력해주세요.', true);
+                input?.focus();
+                return;
+            }
+            const originalHtml = btn.innerHTML;
+            btn.disabled = true;
+            btn.innerHTML = '<i class="fas fa-spinner fa-spin mr-1"></i> 단축 중';
+            try {
+                const shortUrl = await shortenUrlNative(raw);
+                if (resultWrap && resultLink) {
+                    resultLink.textContent = shortUrl;
+                    resultLink.href = sanitizeUrl(shortUrl, '#');
+                    resultWrap.classList.remove('hidden');
+                }
+                shortUrlHistoryItems.unshift({ longUrl: raw, shortUrl });
+                if (shortUrlHistoryItems.length > 4) shortUrlHistoryItems.length = 4;
+                renderShortUrlHistory();
+                await navigator.clipboard.writeText(shortUrl).catch(() => {});
+                if (window.LucianCopy) window.LucianCopy.pulse(btn);
+                showToastMessage(`단축 URL이 복사되었습니다: ${shortUrl}`);
+            } catch (err) {
+                showToastMessage(err.message || 'URL 단축에 실패했습니다.', true);
+            } finally {
+                btn.disabled = false;
+                btn.innerHTML = originalHtml;
+            }
+        };
+        btn.addEventListener('click', executeShorten);
+        if (input && !input.__shortenerKeyBound) {
+            input.__shortenerKeyBound = true;
+            input.addEventListener('keydown', (e) => {
+                if (e.key === 'Enter') {
+                    e.preventDefault();
+                    executeShorten();
+                }
+            });
+        }
+    }
+
+    if (copyBtn && !copyBtn.__shortenerCopyBound) {
+        copyBtn.__shortenerCopyBound = true;
+        copyBtn.addEventListener('click', () => {
+            const url = resultLink?.textContent || '';
+            if (url) copyToClipboard(url, '단축 URL');
+        });
+    }
+
+    if (historyEl && !historyEl.__shortenerHistBound) {
+        historyEl.__shortenerHistBound = true;
+        historyEl.addEventListener('click', (e) => {
+            const copyHistBtn = e.target.closest('.native-short-history-copy');
+            if (!copyHistBtn) return;
+            const item = shortUrlHistoryItems[Number(copyHistBtn.dataset.shortIdx)];
+            if (item && item.shortUrl) copyToClipboard(item.shortUrl, '단축 URL');
+        });
+    }
+}
+
+function handleIncomingGdsPayload(payload) {
+    if (!payload || !Array.isArray(payload.flights) || payload.flights.length === 0) return;
+    const ts = Number(payload.ts) || 0;
+    if (ts > 0 && ts === lastProcessedGdsTimestamp) return;
+    if (ts > 0) lastProcessedGdsTimestamp = ts;
+    addFlightsFromParser(payload.flights);
+}
+
+function setupGdsMultiChannelReceiver() {
+    if (window.__gdsReceiverActive) return;
+    window.__gdsReceiverActive = true;
+
+    window.addEventListener('message', (ev) => {
+        if (ev.origin !== window.location.origin) return;
+        if (ev.data && ev.data.type === 'GDS_PARSED_FLIGHTS') {
+            handleIncomingGdsPayload(ev.data);
+        }
+    });
+
+    if (typeof BroadcastChannel !== 'undefined') {
+        try {
+            const gdsCh = new BroadcastChannel('invoice_gds_channel');
+            gdsCh.onmessage = (ev) => {
+                if (ev.data && ev.data.type === 'GDS_PARSED_FLIGHTS') handleIncomingGdsPayload(ev.data);
+            };
+            const localCh = new BroadcastChannel('invoice_local_channel');
+            localCh.onmessage = (ev) => {
+                if (ev.data && ev.data.type === 'GDS_PARSED_FLIGHTS') handleIncomingGdsPayload(ev.data);
+            };
+        } catch (_) {}
+    }
+
+    window.addEventListener('storage', (ev) => {
+        if (ev.key === '__invoice_gds_payload__' && ev.newValue) {
+            try {
+                const parsed = JSON.parse(ev.newValue);
+                handleIncomingGdsPayload(parsed);
+            } catch (_) {}
+        }
+    });
+}
+
+function hasMeaningfulSessionContent(serializedSessions) {
+    if (!Array.isArray(serializedSessions) || serializedSessions.length === 0) return false;
+    if (serializedSessions.length > 1) return true;
+    const s = serializedSessions[0];
+    if (!s) return false;
+    if (s.dirty) return true;
+    if (Array.isArray(s.customerInfo) && s.customerInfo.some(c => (c.name || '').trim() || (c.phone || '').trim() || (c.email || '').trim())) return true;
+    if (Array.isArray(s.memoTabs) && (s.memoTabs.length > 1 || s.memoTabs.some(t => (t.content || '').trim() && (t.content || '').trim() !== DEFAULT_MEMO_TEXT))) return true;
+    const groups = Object.values(s.quoteGroupsData || {});
+    if (groups.length > 1) return true;
+    for (const g of groups) {
+        if ((g.inclusionText || '').trim() || (g.exclusionText || '').trim()) return true;
+        if (Array.isArray(g.flightSchedule) && g.flightSchedule.length > 0) return true;
+        if (Array.isArray(g.priceInfo) && g.priceInfo.length > 0) return true;
+        if (g.itineraryData && ((g.itineraryData.title || '').trim() || (g.itineraryData.days || []).some(d => (d.activities || []).length > 0))) return true;
+        if (g.hotelMakerData && (g.hotelMakerData.allHotelData || []).some(h => (h.nameEn || '').trim() || (h.description || '').trim() || (h.website || '').trim() || (h.image || '').trim() || ((h.nameKo || '').trim() && !/^새 호텔 \d+$/.test(h.nameKo.trim())))) return true;
+        if (Array.isArray(g.calculators) && g.calculators.some(c => (c.pnr || '').trim())) return true;
+    }
+    return false;
+}
+
+function saveAutosaveSnapshot() {
+    if (isRestoringAutosave || filesManager.size === 0) return;
+    try {
+        const activeSession = getCurrentSession();
+        if (activeSession) {
+            if (activeGroupId) syncGroupUIToData(activeGroupId);
+            syncActiveMemoTabContentFromTextarea();
+            activeSession.customerInfo = getCustomerData();
+            activeSession.quoteGroupsData = quoteGroupsData;
+            activeSession.groupCounter = groupCounter;
+            activeSession.activeGroupId = activeGroupId;
+        }
+
+        const sessions = [];
+        let activeIdx = 0;
+        let idx = 0;
+        filesManager.forEach((session, fid) => {
+            if (fid === currentFileId) activeIdx = idx;
+            sessions.push({
+                displayName: session.displayName || '새 견적서',
+                quoteGroupsData: session.quoteGroupsData || {},
+                groupCounter: session.groupCounter || 0,
+                activeGroupId: session.activeGroupId || null,
+                memoText: session.memoText || '',
+                memoTabs: Array.isArray(session.memoTabs) ? session.memoTabs : [],
+                activeMemoTabId: session.activeMemoTabId || null,
+                customerInfo: Array.isArray(session.customerInfo) ? session.customerInfo : [],
+                dirty: Boolean(session.dirty)
+            });
+            idx++;
+        });
+
+        localStorage.setItem(AUTOSAVE_STORAGE_KEY, JSON.stringify({
+            version: 1,
+            savedAt: Date.now(),
+            activeIdx,
+            sessions
+        }));
+    } catch (err) {
+        console.warn('자동 임시저장 실패:', err);
+    }
+}
+
+function scheduleAutosave() {
+    if (isRestoringAutosave) return;
+    clearTimeout(autosaveTimerId);
+    autosaveTimerId = setTimeout(saveAutosaveSnapshot, 500);
+}
+
+function restoreFromAutosaveIfAvailable() {
+    try {
+        const raw = localStorage.getItem(AUTOSAVE_STORAGE_KEY);
+        if (!raw) return false;
+        const parsed = JSON.parse(raw);
+        if (!parsed || !Array.isArray(parsed.sessions) || !hasMeaningfulSessionContent(parsed.sessions)) {
+            return false;
+        }
+
+        isRestoringAutosave = true;
+        filesManager.clear();
+        currentFileId = null;
+        fileIdCounter = 0;
+        const tabsContainer = document.getElementById('fileTabsContainer');
+        if (tabsContainer) tabsContainer.innerHTML = '';
+
+        const createdIds = [];
+        parsed.sessions.forEach((sData, idx) => {
+            fileIdCounter++;
+            const fid = `file_${fileIdCounter}_${Date.now()}_${idx}`;
+            const session = new FileSession(fid, sData.displayName || `새 견적서`);
+            session.quoteGroupsData = sData.quoteGroupsData || {};
+            session.groupCounter = sData.groupCounter || 0;
+            session.activeGroupId = sData.activeGroupId || Object.keys(session.quoteGroupsData)[0] || null;
+            session.memoText = sData.memoText || '';
+            session.memoTabs = Array.isArray(sData.memoTabs) ? sData.memoTabs : [];
+            session.activeMemoTabId = sData.activeMemoTabId || null;
+            session.customerInfo = Array.isArray(sData.customerInfo) ? sData.customerInfo : [];
+            session.dirty = Boolean(sData.dirty);
+            ensureMemoTabsForSession(session, session.memoText || '');
+            filesManager.set(fid, session);
+            createFileTab(fid, session.displayName, false);
+            updateFileTabUI(fid);
+            createdIds.push(fid);
+        });
+
+        const targetId = createdIds[Math.min(Math.max(0, Number(parsed.activeIdx) || 0), createdIds.length - 1)];
+        if (targetId) {
+            currentFileId = targetId;
+            const targetSession = filesManager.get(targetId);
+            quoteGroupsData = targetSession.quoteGroupsData;
+            groupCounter = targetSession.groupCounter;
+            activeGroupId = targetSession.activeGroupId;
+            document.querySelectorAll('.file-tab').forEach(tab => {
+                const isActive = tab.dataset.fileId === targetId;
+                tab.className = `file-tab flex items-center gap-2 px-3 py-2 rounded-md transition-all cursor-pointer ${
+                    isActive ? 'bg-indigo-100 text-indigo-700 border border-indigo-200' : 'bg-gray-50 text-gray-700 hover:bg-gray-100'
+                }`;
+            });
+            restoreState({
+                quoteGroupsData: targetSession.quoteGroupsData,
+                groupCounter: targetSession.groupCounter,
+                activeGroupId: targetSession.activeGroupId,
+                memoText: targetSession.memoText,
+                memoTabs: targetSession.memoTabs,
+                activeMemoTabId: targetSession.activeMemoTabId,
+                customerInfo: targetSession.customerInfo
+            });
+            updateFileTabUI(targetId);
+        }
+        isRestoringAutosave = false;
+        setTimeout(() => showToastMessage('자동 임시저장된 작업 내역을 복구했습니다.'), 120);
+        return true;
+    } catch (err) {
+        isRestoringAutosave = false;
+        console.warn('임시저장 복구 실패:', err);
+        return false;
+    }
+}
 
 function createMemoTabId() {
     return `memo_${Date.now()}_${Math.floor(Math.random() * 10000)}`;
@@ -185,11 +593,13 @@ class FileSession {
     markDirty() {
         this.dirty = true;
         updateFileTabUI(this.fileId);
+        scheduleAutosave();
     }
 
     markClean() {
         this.dirty = false;
         updateFileTabUI(this.fileId);
+        scheduleAutosave();
     }
 
     // UI 상태 저장
@@ -469,10 +879,10 @@ function makeTabNameEditable(spanElement, groupId) {
 
 // 워크스페이스 내 이벤트 리스너를 다시 바인딩하는 함수
 function rebindWorkspaceEventListeners() {
-    // 파일 불러오기 label 이벤트 재바인딩
+    ensureLoadFileInput();
+    bindNativeUrlShortener();
     const loadFileLabel = document.querySelector('label[for="loadFile"]');
     if (loadFileLabel) {
-        // 기존 이벤트 제거 후 새로 바인딩
         loadFileLabel.replaceWith(loadFileLabel.cloneNode(true));
         const newLoadFileLabel = document.querySelector('label[for="loadFile"]');
         if (newLoadFileLabel) {
@@ -883,6 +1293,24 @@ function rebindWorkspaceEventListeners() {
             });
             
             // 추가 이벤트 리스너들도 재바인딩
+            let pendingSelectTarget = null;
+
+            newContentsContainer.addEventListener('mousedown', (event) => {
+                const target = event.target;
+                pendingSelectTarget = (target.matches('.cost-item, .sales-price') && document.activeElement !== target) ? target : null;
+            });
+
+            newContentsContainer.addEventListener('mouseup', (event) => {
+                const target = event.target;
+                if (pendingSelectTarget && target === pendingSelectTarget) {
+                    pendingSelectTarget = null;
+                    event.preventDefault();
+                    target.select();
+                } else {
+                    pendingSelectTarget = null;
+                }
+            });
+
             newContentsContainer.addEventListener('focusin', (event) => {
                 const target = event.target;
                 if (target.matches('.cost-item, .sales-price')) {
@@ -900,24 +1328,32 @@ function rebindWorkspaceEventListeners() {
                 }
             });
 
-            newContentsContainer.addEventListener('focusout', (event) => {
+            newContentsContainer.addEventListener('paste', (event) => {
+                const target = event.target;
+                if (!target.matches('.cost-item, .sales-price')) return;
+                handleCalcFieldPaste(event, target);
+            });
+
+            newContentsContainer.addEventListener('input', (event) => {
                 const target = event.target;
                 if (target.matches('.cost-item, .sales-price')) {
-                    const rawValue = target.value.trim();
-                    if (rawValue.startsWith('=')) {
-                        target.dataset.formula = rawValue;
-                        const result = evaluateMath(rawValue.substring(1));
-                        target.value = isNaN(result) ? 'Error' : Math.round(result).toLocaleString('ko-KR');
-                    } else {
-                        delete target.dataset.formula;
-                        const numericValue = parseFloat(rawValue.replace(/,/g, '')) || 0;
-                        target.value = numericValue.toLocaleString('ko-KR');
-                    }
-                    const calcContainer = target.closest('.calculator-instance');
-                    if (calcContainer) calculateAll(calcContainer);
+                    handleCalcFieldInput(target);
+                } else if (target.matches('textarea, input')) {
+                    updateCurrentSession();
+                }
+            });
+
+            newContentsContainer.addEventListener('focusout', (event) => {
+                const target = event.target;
+                if (pendingSelectTarget === target) pendingSelectTarget = null;
+                if (target.matches('.cost-item, .sales-price')) {
+                    handleCalcFieldFocusOut(target);
                 } else if(target.matches('.flight-schedule-cell, .price-table-cell, .inclusion-text, .exclusion-text, .price-subgroup-title')) {
-                    const groupId = target.closest('.calculation-group-content').id.split('-').pop();
-                    syncGroupUIToData(groupId);
+                    const groupId = target.closest('.calculation-group-content')?.id.split('-').pop();
+                    if (groupId) {
+                        syncGroupUIToData(groupId);
+                        updateCurrentSession();
+                    }
                 }
             });
 
@@ -949,7 +1385,8 @@ function rebindWorkspaceEventListeners() {
             newContentsContainer.addEventListener('dblclick', (event) => {
                 if(event.target.matches('.sales-price')) {
                     const expression = event.target.dataset.formula || event.target.value;
-                    const calculatedValue = evaluateMath(expression).toString();
+                    const result = evaluateMath(expression);
+                    const calculatedValue = (Number.isFinite(result) ? Math.round(result) : 0).toString();
                     copyToClipboard(calculatedValue, '상품가');
                 } else if(event.target.matches('.copy-customer-info-btn')) {
                      const inputElement = event.target.closest('div').querySelector('input');
@@ -1044,9 +1481,13 @@ function rebindWorkspaceEventListeners() {
         }
     }
     
-    // 고객 정보 컨테이너 이벤트 위임 재바인딩
+    // 고객 정보 컨테이너 이벤트 위임 재바인딩 (중복 리스너 방지)
     const customerInfoContainer = document.getElementById('customerInfoContainer');
-    if (customerInfoContainer) {
+    if (customerInfoContainer && !customerInfoContainer.__customerEventsBound) {
+        customerInfoContainer.__customerEventsBound = true;
+        customerInfoContainer.addEventListener('input', () => {
+            updateCurrentSession();
+        });
         customerInfoContainer.addEventListener('click', (event) => {
             const button = event.target.closest('button');
             if (!button) return;
@@ -1054,6 +1495,7 @@ function rebindWorkspaceEventListeners() {
             if (button.classList.contains('remove-customer-btn')) {
                 if (confirm('이 고객 정보를 삭제하시겠습니까?')) {
                     button.closest('.p-4').remove();
+                    updateCurrentSession();
                 }
             }
             else if (button.classList.contains('copy-customer-info-btn')) {
@@ -1123,17 +1565,17 @@ function initializeWorkspaceForSession(session) {
     // 기본 워크스페이스 HTML 구조 생성
     const workspace = document.getElementById('workspace');
     workspace.innerHTML = `
-        <header class="mb-8 flex justify-between items-center">
-            <div class="flex items-baseline gap-4">
-                <h1 class="text-3xl font-bold text-indigo-700">견적 계산기_2026 버전</h1>
-                <a href="./manual/index.html" target="_blank" class="text-sm font-medium text-indigo-600 hover:text-indigo-800 hover:underline">사용 매뉴얼</a>
+        <header class="mb-8 flex flex-wrap justify-between items-center gap-3">
+            <div class="flex items-baseline gap-4 flex-shrink-0">
+                <h1 class="text-3xl font-bold text-indigo-700 whitespace-nowrap">견적 계산기_2026 버전</h1>
+                <a href="./manual/index.html" target="_blank" class="text-sm font-medium text-indigo-600 hover:text-indigo-800 hover:underline whitespace-nowrap">사용 매뉴얼</a>
             </div>
-            <div class="flex items-center space-x-2 flex-wrap">
-                <button type="button" id="newWindowBtn" class="btn btn-sm btn-secondary"><i class="far fa-window-restore"></i> 새창(Shift+N)</button>
-                <button type="button" id="saveBtn" class="btn btn-sm btn-secondary"><i class="fas fa-save"></i> 저장(F2)</button>
-                <button type="button" id="saveAsBtn" class="btn btn-sm btn-secondary"><i class="fas fa-file-export"></i> 다른 이름으로 저장(F3)</button>
-                <label for="loadFile" class="btn btn-sm btn-secondary cursor-pointer"><i class="fas fa-folder-open"></i> 불러오기(F4)</label>
-                <button type="button" id="recentFilesBtn" class="btn btn-sm btn-secondary"><i class="fas fa-history"></i> 최근 파일(Shift+Y)</button>
+            <div class="flex items-center gap-2 flex-wrap">
+                <button type="button" id="newWindowBtn" class="btn btn-sm btn-secondary whitespace-nowrap"><i class="far fa-window-restore mr-1"></i> 새창(Shift+N)</button>
+                <button type="button" id="saveBtn" class="btn btn-sm btn-secondary whitespace-nowrap"><i class="fas fa-save mr-1"></i> 저장(F2)</button>
+                <button type="button" id="saveAsBtn" class="btn btn-sm btn-secondary whitespace-nowrap"><i class="fas fa-file-export mr-1"></i> 다른 이름으로 저장(F3)</button>
+                <label for="loadFile" class="btn btn-sm btn-secondary cursor-pointer whitespace-nowrap"><i class="fas fa-folder-open mr-1"></i> 불러오기(F4)</label>
+                <button type="button" id="recentFilesBtn" class="btn btn-sm btn-secondary whitespace-nowrap"><i class="fas fa-history mr-1"></i> 최근 파일(Shift+Y)</button>
             </div>
         </header>
         <form id="quoteForm" onsubmit="return false;">
@@ -1160,22 +1602,19 @@ function initializeWorkspaceForSession(session) {
                         <textarea id="memoText" class="w-full flex-grow px-3 py-2 border rounded-md shadow-sm" placeholder="메모 입력..."></textarea>
                         <button type="button" id="copyMemoBtn" class="mt-2 btn btn-sm btn-outline"><i class="far fa-copy"></i> 메모 복사</button>
                     </section>
-                    <section class="w-full sm:w-1/2 p-4 sm:p-6 border border-gray-200 rounded-lg">
-                        <h2 class="text-base font-semibold text-gray-800 mb-4">url 단축기</h2>
-                        <div class="mt-4">
-                            <div class="rounded-md border border-gray-200 overflow-hidden bg-white" style="height: 220px;">
-                                <iframe
-                                    src="https://incomparable-meringue-d33b6b.netlify.app/"
-                                    title="간편 URL 단축기"
-                                    class="w-full"
-                                    style="width: 180%; height: 380px; border: 0; transform: scale(0.56); transform-origin: top left;"
-                                    loading="lazy"
-                                    allow="clipboard-write"
-                                    referrerpolicy="no-referrer-when-downgrade"
-                                    scrolling="no"
-                                ></iframe>
+                    <section class="w-full sm:w-1/2 p-4 sm:p-6 border border-gray-200 rounded-lg flex flex-col">
+                        <h2 class="text-base font-semibold text-gray-800 mb-3">URL 단축기</h2>
+                        <div id="nativeUrlShortenerBox" class="flex flex-col gap-2 flex-grow">
+                            <p class="text-xs text-gray-500">긴 URL을 입력하고 단축하면 클립보드에 자동 복사됩니다.</p>
+                            <div class="flex gap-2">
+                                <input type="url" id="nativeShortUrlInput" aria-label="단축할 URL" placeholder="https://..." class="w-full flex-grow px-3 py-2 border border-gray-300 rounded-md shadow-sm text-xs">
+                                <button type="button" id="nativeShortUrlBtn" class="btn btn-sm btn-primary whitespace-nowrap"><i class="fas fa-link mr-1"></i> 단축·복사</button>
                             </div>
-                            <a href="https://incomparable-meringue-d33b6b.netlify.app/" target="_blank" rel="noopener noreferrer" class="mt-2 inline-block text-sm text-indigo-600 hover:underline">새 창에서 열기</a>
+                            <div id="nativeShortUrlResultWrap" class="hidden mt-1 p-2.5 bg-indigo-50/70 border border-indigo-200 rounded-md flex items-center justify-between gap-2">
+                                <a id="nativeShortUrlResultLink" href="#" target="_blank" rel="noopener noreferrer" class="text-xs font-semibold text-indigo-700 hover:underline truncate"></a>
+                                <button type="button" id="nativeShortUrlCopyBtn" class="btn btn-sm btn-outline bg-white whitespace-nowrap" style="padding:2px 8px;font-size:11px;"><i class="far fa-copy mr-1"></i>복사</button>
+                            </div>
+                            <ul id="nativeShortUrlHistory" class="mt-1 space-y-1 text-xs text-gray-600 overflow-y-auto max-h-28"></ul>
                         </div>
                     </section>
                 </div>
@@ -1289,6 +1728,7 @@ function addFlightsFromParser(parsedFlights) {
     if (!activeGroupData.flightSchedule) activeGroupData.flightSchedule = [];
     activeGroupData.flightSchedule.push(newSubgroup);
     createFlightSubgroup(flightContainer, newSubgroup, activeGroupId);
+    updateCurrentSession();
     showToastMessage("GDS 항공 정보가 추가되었습니다.");
 }
 
@@ -1382,7 +1822,7 @@ function hm_renderTabs(groupId) {
         if (index === hotelData.currentHotelIndex) {
             tabButton.classList.add('active');
         }
-        tabButton.innerHTML = `<span class="tab-title">${hotel.nameKo || `새 호텔 ${index + 1}`}</span><i class="fas fa-times tab-delete-icon" title="이 호텔 정보 삭제"></i>`;
+        tabButton.innerHTML = `<span class="tab-title">${escapeHtml(hotel.nameKo || `새 호텔 ${index + 1}`)}</span><i class="fas fa-times tab-delete-icon" title="이 호텔 정보 삭제"></i>`;
         
         tabsContainer.insertBefore(tabButton, addBtn);
     });
@@ -1466,14 +1906,7 @@ function hm_previewHotelInfo(groupId) {
         return;
     }
     const previewHtml = hm_generateFullPreviewHtml(hotelData.allHotelData);
-    const previewWindow = window.open('', '_blank', 'width=900,height=600,scrollbars=yes,resizable=yes');
-    if (previewWindow) {
-        previewWindow.document.open();
-        previewWindow.document.write(previewHtml);
-        previewWindow.document.close();
-    } else {
-        showToastMessage('팝업이 차단되어 미리보기를 열 수 없습니다.', true);
-    }
+    openHtmlPreviewModal('호텔카드 미리보기', previewHtml);
 }
 
 async function hm_openLoadHotelSetModal(groupId) {
@@ -1514,12 +1947,13 @@ async function hm_openLoadHotelSetModal(groupId) {
         const renderList = (sets) => {
             listEl.innerHTML = sets.length ? '' : `<li class="p-3 text-center text-gray-500">결과가 없습니다.</li>`;
             sets.forEach(set => {
+                const setName = set.name || set.id || '이름 없음';
                 const li = document.createElement('li');
                 li.className = 'p-3 hover:bg-gray-100 cursor-pointer';
-                li.textContent = set.name;
+                li.textContent = setName;
                 li.addEventListener('click', () => {
                     hm_addHotelsFromDbToGroup(groupId, set.hotels);
-                    showToastMessage(`'${set.name}'의 호텔 정보가 현재 목록에 추가되었습니다.`);
+                    showToastMessage(`'${setName}'의 호텔 정보가 현재 목록에 추가되었습니다.`);
                     closeModal();
                 });
                 listEl.appendChild(li);
@@ -1528,7 +1962,7 @@ async function hm_openLoadHotelSetModal(groupId) {
         
         searchInput.addEventListener('input', () => {
             const term = searchInput.value.toLowerCase();
-            const filtered = allSets.filter(s => s.name.toLowerCase().includes(term));
+            const filtered = allSets.filter(s => String(s.name || s.id || '').toLowerCase().includes(term));
             renderList(filtered);
         });
 
@@ -1564,14 +1998,15 @@ function hm_addHotelsFromDbToGroup(groupId, hotelsToAdd) {
  */
 function hm_generateHotelCardHtml(hotel) {
     const placeholderImage = 'https://placehold.co/400x300/e2e8f0/cbd5e0?text=No+Image';
-    const currentHotelImage = (typeof hotel.image === 'string' && hotel.image.startsWith('http')) ? hotel.image : placeholderImage;
+    const currentHotelImage = sanitizeUrl(hotel.image, placeholderImage);
+    const safeWebsite = sanitizeUrl(hotel.website, '');
 
     const descriptionItems = hotel.description ? hotel.description.split('\n').filter(line => line.trim() !== '') : [];
     const descriptionHtml = descriptionItems.map(item => `
-      <div style="margin-bottom: 6px; line-height: 1.6;"><span style="font-size: 12px; color: #34495e;">${item.replace(/● /g, '')}</span></div>`).join('');
+      <div style="margin-bottom: 6px; line-height: 1.6;"><span style="font-size: 12px; color: #34495e;">${escapeHtml(item.replace(/● /g, ''))}</span></div>`).join('');
 
-    const websiteButtonHtml = hotel.website ? `
-      <div style="margin-top: 20px;"><a href="${hotel.website}" target="_blank" style="background-color: #3498db; color: #ffffff; padding: 10px 20px; border-radius: 6px; text-decoration: none; font-weight: 500; font-size: 12px;">웹사이트 바로가기</a></div>` : '';
+    const websiteButtonHtml = safeWebsite ? `
+      <div style="margin-top: 20px;"><a href="${escapeHtml(safeWebsite)}" target="_blank" rel="noopener noreferrer" style="background-color: #3498db; color: #ffffff; padding: 10px 20px; border-radius: 6px; text-decoration: none; font-weight: 500; font-size: 12px;">웹사이트 바로가기</a></div>` : '';
 
     // 기존 <table> 기반 코드를 <div> 기반(첨부파일) 코드로 대체
     return `
@@ -1579,10 +2014,10 @@ function hm_generateHotelCardHtml(hotel) {
 
   <div style="width: 100%; max-width: 320px; margin-right: 24px; margin-bottom: 24px; box-sizing: border-box;">
     <div style="background-color: #ffffff; border-radius: 12px; box-shadow: 0 4px 15px rgba(0,0,0,0.1); overflow: hidden;">
-      <img src="${currentHotelImage}" alt="${hotel.nameKo || '호텔 이미지'}" style="width: 100%; height: auto; display: block;" onerror="this.onerror=null; this.src='${placeholderImage}';">
+      <img src="${escapeHtml(currentHotelImage)}" alt="${escapeHtml(hotel.nameKo || '호텔 이미지')}" style="width: 100%; height: auto; display: block;" onerror="this.onerror=null; this.src='${placeholderImage}';">
       <div style="padding: 16px 20px;">
-        <div style="font-size: 14px; font-weight: bold; color: #2c3e50;">${hotel.nameKo || '호텔명 없음'}</div>
-        ${hotel.nameEn ? `<div style="font-size: 12px; color: #7f8c8d; margin-top: 4px;">${hotel.nameEn}</div>` : ''}
+        <div style="font-size: 14px; font-weight: bold; color: #2c3e50;">${escapeHtml(hotel.nameKo || '호텔명 없음')}</div>
+        ${hotel.nameEn ? `<div style="font-size: 12px; color: #7f8c8d; margin-top: 4px;">${escapeHtml(hotel.nameEn)}</div>` : ''}
       </div>
     </div>
   </div>
@@ -1600,8 +2035,8 @@ function hm_generateHotelCardHtml(hotel) {
 
 function hm_generateFullPreviewHtml(data) {
     const hotelName = data.length > 0 ? data[0].nameKo : '호텔';
-    const sliderHead = data.length > 1 ? `<link rel="stylesheet" href="https://unpkg.com/swiper/swiper-bundle.min.css" /><script src="https://unpkg.com/swiper/swiper-bundle.min.js"></script>` : '';
-    const sliderBodyScript = data.length > 1 ? `<script>new Swiper('.swiper', {loop: true, pagination: {el: '.swiper-pagination', clickable: true}, navigation: {nextEl: '.swiper-button-next', prevEl: '.swiper-button-prev'}});</script>` : '';
+    const sliderHead = data.length > 1 ? `<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/swiper@11/swiper-bundle.min.css" /><script src="https://cdn.jsdelivr.net/npm/swiper@11/swiper-bundle.min.js"></script>` : '';
+    const sliderBodyScript = data.length > 1 ? `<script>if(typeof Swiper!=='undefined'){new Swiper('.swiper', {loop: true, pagination: {el: '.swiper-pagination', clickable: true}, navigation: {nextEl: '.swiper-button-next', prevEl: '.swiper-button-prev'}});}</script>` : '';
     
     let bodyContent;
     if (data.length > 1) {
@@ -1613,7 +2048,7 @@ function hm_generateFullPreviewHtml(data) {
         bodyContent = '<h1 style="text-align: center;">표시할 호텔 정보가 없습니다.</h1>';
     }
 
-    return `<!DOCTYPE html><html lang="ko"><head><meta charset="UTF-8"><title>호텔 안내: ${hotelName}</title>${sliderHead}<style>body{font-family:'Malgun Gothic',sans-serif;background-color:#f0f2f5;display:flex;justify-content:center;align-items:center;min-height:100vh;padding:2rem;box-sizing:border-box;margin:0;}.swiper-slide{display:flex;justify-content:center;align-items:center;}</style></head><body>${bodyContent}${sliderBodyScript}</body></html>`;
+    return `<!DOCTYPE html><html lang="ko"><head><meta charset="UTF-8"><title>호텔 안내: ${escapeHtml(hotelName)}</title>${sliderHead}<style>body{font-family:'Malgun Gothic',sans-serif;background-color:#f0f2f5;display:flex;justify-content:center;align-items:center;min-height:100vh;padding:2rem;box-sizing:border-box;margin:0;}.swiper-slide{display:flex;justify-content:center;align-items:center;}</style></head><body>${bodyContent}${sliderBodyScript}</body></html>`;
 }
 
 // =======================================================================
@@ -1742,7 +2177,7 @@ function ip_renderDays(groupId, container) {
         const expandedIcon = `<svg class="toggle-icon w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7"></path></svg>`;
         const collapsedIcon = `<svg class="toggle-icon w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7"></path></svg>`;
         let dateDisplayHTML = day.editingDate
-            ? `<input type="text" class="date-edit-input-text" value="${day.date}" placeholder="YYYY-MM-DD"><button class="save-date-button icon-button" title="날짜 저장">${ip_saveIconSVG}</button><button class="cancel-date-edit-button icon-button" title="취소">${ip_cancelIconSVG}</button>`
+            ? `<input type="text" class="date-edit-input-text" value="${escapeHtml(day.date)}" placeholder="YYYY-MM-DD"><button class="save-date-button icon-button" title="날짜 저장">${ip_saveIconSVG}</button><button class="cancel-date-edit-button icon-button" title="취소">${ip_cancelIconSVG}</button>`
             : `<h2 class="day-header-title">${ip_formatDate(day.date, dayIndex + 1)}</h2>`;
         daySection.innerHTML = `<div class="ip-day-header-container day-header-container"><div class="ip-day-header-main">${dateDisplayHTML}</div><div class="ip-day-header-controls"><button class="delete-day-button icon-button" title="이 날짜 삭제">${ip_deleteIconSVG}</button><button class="day-toggle-button icon-button">${day.isCollapsed ? collapsedIcon : expandedIcon}</button></div></div><div class="day-content-wrapper ${day.isCollapsed ? 'hidden' : ''}"><div class="activities-list ip-activities-list pt-1" data-day-index="${dayIndex}"></div><button class="add-activity-button mt-2 ml-2 btn btn-sm btn-outline"><i class="fas fa-plus mr-1"></i>일정 추가</button></div>`;
         daysContainer.appendChild(daySection);
@@ -1821,15 +2256,16 @@ function ip_renderActivities(activitiesListElement, activities, dayIndex, groupI
         const card = document.createElement('div'); card.className = 'ip-activity-card activity-card';
         card.dataset.activityId = activity.id; card.dataset.dayIndex = dayIndex; card.dataset.activityIndex = activityIndex;
         const summaryLabel = (activity.title || '').trim() || (activity.locationLink || '').trim() || '활동';
-        const imageHTML = activity.imageUrl ? `<img src="${activity.imageUrl}" alt="${activity.title}" class="ip-card-image card-image" onerror="this.style.display='none';">` : '';
-        const descHTML = activity.description ? `<div class="card-description">${activity.description.replace(/\n/g, '<br>')}</div>` : '';
-        const locHTML = activity.locationLink ? `<div class="card-location">장소: ${activity.locationLink}</div>` : '';
-        const costHTML = activity.cost ? `<div class="card-cost">💰 ${activity.cost}</div>` : '';
-        const notesHTML = activity.notes ? `<div class="card-notes">📝 ${activity.notes.replace(/\n/g, '<br>')}</div>` : '';
+        const safeImgUrl = sanitizeUrl(activity.imageUrl, '');
+        const imageHTML = safeImgUrl ? `<img src="${escapeHtml(safeImgUrl)}" alt="${escapeHtml(activity.title || '')}" class="ip-card-image card-image" onerror="this.style.display='none';">` : '';
+        const descHTML = activity.description ? `<div class="card-description">${escapeHtml(activity.description).replace(/\n/g, '<br>')}</div>` : '';
+        const locHTML = activity.locationLink ? `<div class="card-location">장소: ${escapeHtml(activity.locationLink)}</div>` : '';
+        const costHTML = activity.cost ? `<div class="card-cost">💰 ${escapeHtml(activity.cost)}</div>` : '';
+        const notesHTML = activity.notes ? `<div class="card-notes">📝 ${escapeHtml(activity.notes).replace(/\n/g, '<br>')}</div>` : '';
         const detailBodyHTML = `${descHTML}${imageHTML}${locHTML}${costHTML}${notesHTML}`;
-        const hasExtraDetails = [activity.description, activity.imageUrl, activity.locationLink, activity.cost, activity.notes]
+        const hasExtraDetails = [activity.description, safeImgUrl, activity.locationLink, activity.cost, activity.notes]
             .some(value => String(value || '').trim() !== '');
-        const summaryInnerHTML = `<span class="card-icon">${activity.icon || '&nbsp;'}</span><span class="card-time" data-time-value="${activity.time || ''}">${ip_formatTimeToHHMM(activity.time)}</span><span class="ip-activity-summary-label">${summaryLabel}</span>`;
+        const summaryInnerHTML = `<span class="card-icon">${activity.icon ? escapeHtml(activity.icon) : '&nbsp;'}</span><span class="card-time" data-time-value="${escapeHtml(activity.time || '')}">${ip_formatTimeToHHMM(activity.time)}</span><span class="ip-activity-summary-label">${escapeHtml(summaryLabel)}</span>`;
         const collapsibleSectionHTML = hasExtraDetails
             ? `<details class="ip-activity-details"${activity.isExpanded ? ' open' : ''}><summary class="ip-activity-summary">${summaryInnerHTML}<span class="ip-activity-summary-chevron">⌄</span></summary><div class="ip-activity-details-body">${detailBodyHTML}</div></details>`
             : `<div class="ip-activity-summary ip-activity-summary-static">${summaryInnerHTML}</div>`;
@@ -2194,9 +2630,14 @@ async function ip_handleCopyInlineHtml(groupId) {
     }
 }
 function ip_handleInlinePreview(groupId) {
-    const html = ip_generateInlineStyledHTML(quoteGroupsData[groupId].itineraryData, { includeStyles: true });
-    const previewWindow = window.open('', '_blank');
-    if (previewWindow) { previewWindow.document.write(html); previewWindow.document.close(); } else { showToastMessage("팝업이 차단되었습니다.", true); }
+    const itineraryData = quoteGroupsData[groupId]?.itineraryData;
+    if (!itineraryData || !Array.isArray(itineraryData.days) || itineraryData.days.length === 0) {
+        showToastMessage('미리보기할 일정 정보가 없습니다.', true);
+        return;
+    }
+    const fragment = ip_generateInlineStyledHTML(itineraryData, { includeStyles: true });
+    const fullDoc = `<!DOCTYPE html><html lang="ko"><head><meta charset="UTF-8"><title>${escapeHtml(itineraryData.title || '상세 일정표')}</title><style>body{margin:0;padding:24px;background:#f8fafc;}</style></head><body>${fragment}</body></html>`;
+    openHtmlPreviewModal('상세 일정표 미리보기', fullDoc);
 }
 
 /**
@@ -2211,21 +2652,22 @@ function ip_generateInlineStyledHTML(itineraryData, options = {}) {
     let daysHTML = '';
     (itineraryData.days || []).forEach((day, dayIndex) => {
         let activitiesHTML = (day.activities || []).map(activity => {
-            const imageHTML = activity.imageUrl ? `
+            const safeImgUrl = sanitizeUrl(activity.imageUrl, '');
+            const imageHTML = safeImgUrl ? `
               <div style="margin-top:8px;">
-                <img src="${activity.imageUrl}" alt="${activity.title}" style="max-width: 100%; height:auto;border-radius:4px;display:block;" onerror="this.style.display='none';">
+                <img src="${escapeHtml(safeImgUrl)}" alt="${escapeHtml(activity.title || '')}" style="max-width: 100%; height:auto;border-radius:4px;display:block;" onerror="this.style.display='none';">
               </div>` : '';
             
-            const costHTML = activity.cost ? `<div style="font-size:12px;margin-top:4px;">💰 ${activity.cost}</div>` : '';
-            const notesHTML = activity.notes ? `<div style="font-size:12px;margin-top:4px;white-space:pre-wrap;">📝 ${activity.notes.replace(/\n/g, '<br>')}</div>` : '';
-            const descHTML = activity.description ? `<div style="font-size:12px;white-space:pre-wrap;">${activity.description.replace(/\n/g, '<br>')}</div>` : '';
+            const costHTML = activity.cost ? `<div style="font-size:12px;margin-top:4px;">💰 ${escapeHtml(activity.cost)}</div>` : '';
+            const notesHTML = activity.notes ? `<div style="font-size:12px;margin-top:4px;white-space:pre-wrap;">📝 ${escapeHtml(activity.notes).replace(/\n/g, '<br>')}</div>` : '';
+            const descHTML = activity.description ? `<div style="font-size:12px;white-space:pre-wrap;">${escapeHtml(activity.description).replace(/\n/g, '<br>')}</div>` : '';
             const summaryLabel = (activity.title || '').trim() || '활동';
-            const hasExtraDetails = [activity.description, activity.imageUrl, activity.cost, activity.notes]
+            const hasExtraDetails = [activity.description, safeImgUrl, activity.cost, activity.notes]
                 .some(value => String(value || '').trim() !== '');
             const summaryInnerHTML = `
-                <span style="font-size:14px;">${activity.icon || '-'}</span>
+                <span style="font-size:14px;">${escapeHtml(activity.icon || '-')}</span>
                 <span style="font-size:12px;font-weight:bold;min-width:42px;">${ip_formatTimeToHHMM(activity.time) || ''}</span>
-                <span style="font-size:13px;font-weight:600;flex:1;min-width:0;">${summaryLabel}</span>`;
+                <span style="font-size:13px;font-weight:600;flex:1;min-width:0;">${escapeHtml(summaryLabel)}</span>`;
             const cardBodyHTML = `${descHTML}${imageHTML}${costHTML}${notesHTML}`;
             if (hasExtraDetails) {
                 return `
@@ -2271,7 +2713,7 @@ function ip_generateInlineStyledHTML(itineraryData, options = {}) {
     // [수정] main 태그의 padding: 0 16px -> 0 으로 변경하여 전체 컨테이너 여백 제거
     return `
 <main style="max-width: 750px; margin: auto; padding: 0; font-family: 'Malgun Gothic', '맑은 고딕', sans-serif;">
-  ${hideTitleForCopy ? '' : `<header style="padding-top: 15px;"> <h1 style="font-size: 24px; font-weight: bold;">${itineraryData.title}</h1>
+  ${hideTitleForCopy ? '' : `<header style="padding-top: 15px;"> <h1 style="font-size: 24px; font-weight: bold;">${escapeHtml(itineraryData.title || '')}</h1>
   </header>`}
   ${daysHTML}
 </main>`;
@@ -2304,11 +2746,12 @@ async function ip_openLoadTripModal(groupId) {
         const renderList = (sets) => {
             listEl.innerHTML = sets.length ? '' : '<li class="p-3 text-center text-gray-500">템플릿이 없습니다.</li>';
             sets.forEach(template => {
+                const tplTitle = template.title || template.id || '제목 없음';
                 const li = document.createElement('li');
                 li.className = 'p-3 hover:bg-gray-100 cursor-pointer';
-                li.textContent = template.title;
+                li.textContent = tplTitle;
                 li.onclick = () => {
-                    if (confirm(`'${template.title}' 일정을 현재 견적에 불러오시겠습니까?\n(기존 일정은 모두 교체됩니다.)`)) {
+                    if (confirm(`'${tplTitle}' 일정을 현재 견적에 불러오시겠습니까?\n(기존 일정은 모두 교체됩니다.)`)) {
                         ip_loadTripFromFirestore(template.id, groupId);
                         modal.classList.add('hidden');
                     }
@@ -2317,7 +2760,7 @@ async function ip_openLoadTripModal(groupId) {
             });
         };
         
-        searchInput.oninput = () => renderList(templates.filter(t => t.title.toLowerCase().includes(searchInput.value.toLowerCase())));
+        searchInput.oninput = () => renderList(templates.filter(t => String(t.title || t.id || '').toLowerCase().includes(searchInput.value.toLowerCase())));
         renderList(templates);
 
     } catch (error) { loadingMsg.textContent = "템플릿 목록 로딩 실패"; showToastMessage("템플릿 로딩 중 오류 발생", true); }
@@ -2349,11 +2792,11 @@ async function ip_loadTripFromFirestore(tripId, groupId) {
 function createCustomerCard(initialData = { name: '', phone: '', email: '' }) {
     const container = document.getElementById('customerInfoContainer');
     if (!container) return;
-    const cardId = `customer_${Date.now()}`;
+    const cardId = `customer_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
     const card = document.createElement('div');
     card.className = 'p-4 border border-gray-200 rounded-lg relative flex-grow sm:flex-grow-0 sm:min-w-[300px]';
     card.id = cardId;
-    card.innerHTML = `<button type="button" class="absolute top-1 right-1 text-gray-400 hover:text-red-500 text-xs remove-customer-btn p-1" title="고객 삭제"><i class="fas fa-times"></i></button><div class="space-y-3 text-sm"><div class="flex items-center gap-2"><label for="customerName_${cardId}" class="font-medium text-gray-800 w-12 text-left flex-shrink-0">고객명</label><input type="text" id="customerName_${cardId}" class="w-full flex-grow px-3 py-2 border border-gray-300 rounded-md shadow-sm" data-field="name" value="${initialData.name}"><button type="button" class="inline-copy-btn copy-customer-info-btn" title="고객명 복사"><i class="far fa-copy"></i></button></div><div class="flex items-center gap-2"><label for="customerPhone_${cardId}" class="font-medium text-gray-800 w-12 text-left flex-shrink-0">연락처</label><input type="tel" id="customerPhone_${cardId}" class="w-full flex-grow px-3 py-2 border border-gray-300 rounded-md shadow-sm" data-field="phone" value="${initialData.phone}"><button type="button" class="inline-copy-btn copy-customer-info-btn" title="연락처 복사"><i class="far fa-copy"></i></button></div><div class="flex items-center gap-2"><label for="customerEmail_${cardId}" class="font-medium text-gray-800 w-12 text-left flex-shrink-0">이메일</label><input type="email" id="customerEmail_${cardId}" class="w-full flex-grow px-3 py-2 border border-gray-300 rounded-md shadow-sm" data-field="email" value="${initialData.email}"><button type="button" class="inline-copy-btn copy-customer-info-btn" title="이메일 복사"><i class="far fa-copy"></i></button></div></div>`;
+    card.innerHTML = `<button type="button" class="absolute top-1 right-1 text-gray-400 hover:text-red-500 text-xs remove-customer-btn p-1" title="고객 삭제"><i class="fas fa-times"></i></button><div class="space-y-3 text-sm"><div class="flex items-center gap-2"><label for="customerName_${cardId}" class="font-medium text-gray-800 w-12 text-left flex-shrink-0">고객명</label><input type="text" id="customerName_${cardId}" class="w-full flex-grow px-3 py-2 border border-gray-300 rounded-md shadow-sm" data-field="name" value="${escapeHtml(initialData.name || '')}"><button type="button" class="inline-copy-btn copy-customer-info-btn" title="고객명 복사"><i class="far fa-copy"></i></button></div><div class="flex items-center gap-2"><label for="customerPhone_${cardId}" class="font-medium text-gray-800 w-12 text-left flex-shrink-0">연락처</label><input type="tel" id="customerPhone_${cardId}" class="w-full flex-grow px-3 py-2 border border-gray-300 rounded-md shadow-sm" data-field="phone" value="${escapeHtml(initialData.phone || '')}"><button type="button" class="inline-copy-btn copy-customer-info-btn" title="연락처 복사"><i class="far fa-copy"></i></button></div><div class="flex items-center gap-2"><label for="customerEmail_${cardId}" class="font-medium text-gray-800 w-12 text-left flex-shrink-0">이메일</label><input type="email" id="customerEmail_${cardId}" class="w-full flex-grow px-3 py-2 border border-gray-300 rounded-md shadow-sm" data-field="email" value="${escapeHtml(initialData.email || '')}"><button type="button" class="inline-copy-btn copy-customer-info-btn" title="이메일 복사"><i class="far fa-copy"></i></button></div></div>`;
     container.appendChild(card);
 }
 function getCustomerData() {
@@ -2372,33 +2815,161 @@ function getCustomerData() {
     return customers;
 }
 
-const evaluateMath = (expression) => { 
-    if (typeof expression !== 'string' || !expression) return 0; 
-    const formula = expression.startsWith('=') ? expression.substring(1) : expression;
-    const s = formula.replace(/,/g, ''); 
-    if (!/^[0-9+\-*/().\s]+$/.test(s)) { 
-        return parseFloat(s) || 0; 
-    } 
-    try { 
-        return new Function('return ' + s)(); 
-    } catch (e) { 
-        return parseFloat(s) || 0; 
-    } 
+const normalizeNumericText = (raw) => String(raw ?? '')
+    .normalize('NFKC')
+    .replace(/[×✕✖]/g, '*')
+    .replace(/[÷]/g, '/')
+    .replace(/[−–—]/g, '-');
+
+const extractNumericString = (raw, { allowNegative = true, allowDecimal = true } = {}) => {
+    const norm = normalizeNumericText(raw);
+    if (!/\d/.test(norm)) return '';
+    const isNegative = allowNegative && /^[^\d]*-/.test(norm);
+    let cleaned = norm.replace(/[^0-9.]/g, '').replace(/^\.+|\.+$/g, '');
+    if (!allowDecimal) {
+        cleaned = cleaned.split('.')[0];
+    } else {
+        const dotIdx = cleaned.indexOf('.');
+        if (dotIdx !== -1) {
+            cleaned = cleaned.slice(0, dotIdx + 1) + cleaned.slice(dotIdx + 1).replace(/\./g, '');
+        }
+    }
+    if (!cleaned) return '';
+    return (isNegative ? '-' : '') + cleaned;
 };
+
+const sanitizeFormulaString = (raw) => {
+    const norm = normalizeNumericText(raw).trim();
+    if (!norm) return null;
+    const startsWithEq = norm.startsWith('=');
+    const exprCandidate = (startsWithEq ? norm.slice(1) : norm).replace(/,/g, '').replace(/\s+/g, '');
+    if (!exprCandidate) return startsWithEq ? '' : null;
+
+    if (startsWithEq) {
+        const body = exprCandidate.replace(/[^0-9+\-*/().]/g, '');
+        return body ? '=' + body : '';
+    }
+
+    // '=' 없이도 사칙연산(예: 120000+34000, (100000+20000)*2, 200000-50000)을 수식으로 자동 인식
+    if (/^[0-9+\-*/().]+$/.test(exprCandidate) && (/[+*/()]/.test(exprCandidate) || /\d-/.test(exprCandidate))) {
+        return '=' + exprCandidate;
+    }
+    return null;
+};
+
+const hasExplicitFormulaAttempt = (raw) => {
+    const norm = normalizeNumericText(raw).trim();
+    if (!norm) return false;
+    if (norm.startsWith('=')) return true;
+    const stripped = norm.replace(/,/g, '').replace(/\s+/g, '');
+    return /^[0-9+\-*/().]+$/.test(stripped) && (/[+*/()]/.test(stripped) || /\d-/.test(stripped));
+};
+
+const tryEvaluateMathExpression = (rawExpr) => {
+    const norm = normalizeNumericText(rawExpr).trim();
+    const body = (norm.startsWith('=') ? norm.slice(1) : norm).replace(/,/g, '').replace(/\s+/g, '');
+    if (!body || !/^[0-9+\-*/().]+$/.test(body)) return { ok: false, value: 0 };
+    if (/[+\-*/]{2,}/.test(body.replace(/([*/(])-/, '$1')) || /^[*/)]|[+\-*/(]$/.test(body) || /\(\)/.test(body)) {
+        return { ok: false, value: 0 };
+    }
+    try {
+        const res = new Function('return (' + body + ')')();
+        if (typeof res === 'number' && Number.isFinite(res)) {
+            return { ok: true, value: res };
+        }
+    } catch (_) {}
+    return { ok: false, value: 0 };
+};
+
+const parseNumericValue = (raw, options) => {
+    const evalRes = tryEvaluateMathExpression(raw);
+    if (evalRes.ok) return evalRes.value;
+    const cleaned = extractNumericString(raw, options);
+    return cleaned ? (parseFloat(cleaned) || 0) : 0;
+};
+
+const evaluateMath = (expression) => {
+    if (typeof expression !== 'string' || !expression) return 0;
+    const evalRes = tryEvaluateMathExpression(expression);
+    if (evalRes.ok) return evalRes.value;
+    if (hasExplicitFormulaAttempt(expression)) return NaN;
+    return parseNumericValue(expression);
+};
+
+function handleCalcFieldPaste(event, target) {
+    const pastedText = (event.clipboardData || window.clipboardData)?.getData('text/plain') || '';
+    event.preventDefault();
+    const cleaned = sanitizeFormulaString(pastedText) ?? extractNumericString(pastedText);
+    if (!cleaned) return;
+    const start = target.selectionStart ?? target.value.length;
+    const end = target.selectionEnd ?? target.value.length;
+    target.value = target.value.slice(0, start) + cleaned + target.value.slice(end);
+    const cursor = start + cleaned.length;
+    target.setSelectionRange(cursor, cursor);
+    target.dispatchEvent(new Event('input', { bubbles: true }));
+}
+
+function handleCalcFieldInput(target) {
+    const rawValue = target.value.trim();
+    const formula = sanitizeFormulaString(rawValue);
+    if (formula) {
+        target.dataset.formula = formula;
+    } else if (!rawValue.startsWith('=')) {
+        delete target.dataset.formula;
+    }
+    const calcContainer = target.closest('.calculator-instance');
+    if (calcContainer) calculateAll(calcContainer);
+    updateCurrentSession();
+}
+
+function handleCalcFieldFocusOut(target) {
+    const rawValue = target.value.trim();
+    if (!rawValue) {
+        delete target.dataset.formula;
+        target.value = '0';
+    } else if (hasExplicitFormulaAttempt(rawValue)) {
+        const formula = sanitizeFormulaString(rawValue);
+        const evalRes = formula ? tryEvaluateMathExpression(formula) : { ok: false, value: 0 };
+        if (formula && evalRes.ok) {
+            target.dataset.formula = formula;
+            target.value = Math.round(evalRes.value).toLocaleString('ko-KR');
+        } else {
+            target.dataset.formula = rawValue.startsWith('=') ? rawValue : ('=' + rawValue);
+            showToastMessage('수식 형식을 확인해주세요. (예: 120000+34000)', true);
+        }
+    } else {
+        delete target.dataset.formula;
+        const numericValue = parseNumericValue(rawValue);
+        target.value = Math.round(numericValue).toLocaleString('ko-KR');
+    }
+    const calcContainer = target.closest('.calculator-instance');
+    if (calcContainer) calculateAll(calcContainer);
+    const groupId = target.closest('.calculation-group-content')?.id.split('-').pop();
+    if (groupId) syncGroupUIToData(groupId);
+    updateCurrentSession();
+}
 const formatCurrency = (amount) => new Intl.NumberFormat('ko-KR').format(Math.round(amount)) + ' 원';
 const formatPercentage = (value) => (isNaN(value) || !isFinite(value) ? 0 : value * 100).toFixed(2) + ' %';
 const copyHtmlToClipboard = (htmlString) => {
     if (!htmlString || htmlString.trim() === "") { showToastMessage('복사할 내용이 없습니다.', true); return; }
-    navigator.clipboard.writeText(htmlString).then(() => showToastMessage('HTML 소스 코드가 클립보드에 복사되었습니다.'))
+    navigator.clipboard.writeText(htmlString).then(() => {
+        if (window.LucianCopy) window.LucianCopy.pulse();
+        showToastMessage('HTML 소스 코드가 클립보드에 복사되었습니다.');
+    })
     .catch(err => { console.error('클립보드 복사 실패:', err); showToastMessage('복사에 실패했습니다.', true); });
 };
 function copyToClipboard(text, fieldName = '텍스트') {
     if (!text || text.trim() === "") { showToastMessage('복사할 내용이 없습니다.', true); return; }
     navigator.clipboard.writeText(text).then(() => {
+        if (window.LucianCopy) window.LucianCopy.pulse();
         showToastMessage(`'${text}' (${fieldName}) 클립보드에 복사되었습니다.`);
     }).catch(err => { console.error('클립보드 복사 실패:', err); showToastMessage('복사에 실패했습니다.', true); });
 }
 function showToastMessage(message, isError = false) {
+    if (window.LucianToast && typeof window.LucianToast.push === 'function') {
+        window.LucianToast.push(message, isError);
+        return;
+    }
     const toastContainer = document.getElementById('toast-container');
     if (!toastContainer) return;
     const toast = document.createElement('div');
@@ -2433,9 +3004,163 @@ function getAppBasePath() {
     return '/';
 }
 
+const GDS_CITY_CODE_MAP = {
+    "ICN": "인천", "GMP": "서울(김포)", "PUS": "부산", "CJU": "제주", "TAE": "대구", "CJJ": "청주", "MWX": "무안", "YNY": "양양",
+    "NRT": "도쿄(나리타)", "HND": "도쿄(하네다)", "KIX": "오사카(간사이)", "FUK": "후쿠오카", "CTS": "삿포로(신치토세)", "OKA": "오키나와", "NGO": "나고야",
+    "PEK": "베이징(수도)", "PVG": "상하이(푸동)", "CAN": "광저우", "HKG": "홍콩", "MFM": "마카오",
+    "TPE": "타이베이(타오위안)", "TSA": "타이베이(송산)", "KHH": "가오슝", "RMQ": "타이중",
+    "SGN": "호치민", "HAN": "하노이", "DAD": "다낭", "CXR": "나트랑(깜란)", "PQC": "푸꾸옥", "HPH": "하이퐁", "DLI": "달랏", "VCA": "껀터",
+    "BKK": "방콕(수완나품)", "DMK": "방콕(돈므앙)", "HKT": "푸켓", "CNX": "치앙마이", "KBV": "끄라비", "USM": "코사무이", "CEI": "치앙라이", "HDY": "핫야이", "UTP": "파타야(우타파오)",
+    "SIN": "싱가포르", "KUL": "쿠알라룸푸르", "MNL": "마닐라", "CEB": "세부", "DPS": "발리(덴파사르)", "JKT": "자카르타",
+    "DEL": "델리", "BOM": "뭄바이", "DXB": "두바이", "AUH": "아부다비", "DOH": "도하",
+    "LAX": "로스앤젤레스", "SFO": "샌프란시스코", "JFK": "뉴욕(JFK)", "EWR": "뉴어크", "ORD": "시카고(오헤어)", "ATL": "애틀랜타", "DFW": "댈러스/포트워스",
+    "LAS": "라스베이거스", "MIA": "마이애미", "SEA": "시애틀", "DEN": "덴버", "HNL": "호놀룰루",
+    "YVR": "밴쿠버", "YYZ": "토론토", "MEX": "멕시코시티", "CUN": "칸쿤",
+    "GRU": "상파울루", "EZE": "부에노스아이레스", "SCL": "산티아고",
+    "LHR": "런던(히드로)", "LGW": "런던(개트윅)", "CDG": "파리(샤를 드골)", "ORY": "파리(오를리)",
+    "FRA": "프랑크푸르트", "MUC": "뮌헨", "AMS": "암스테르담", "FCO": "로마(피우미치노)", "MXP": "밀라노(말펜사)",
+    "MAD": "마드리드", "BCN": "바르셀로나", "ZRH": "취리히", "GVA": "제네바", "VIE": "비엔나",
+    "IST": "이스탄불", "ATH": "아테네", "PRG": "프라하", "BUD": "부다페스트", "WAW": "바르샤바", "SVO": "모스크바(셰레메티예보)",
+    "SYD": "시드니", "MEL": "멜버른", "BNE": "브리즈번", "AKL": "오클랜드",
+    "GUM": "괌", "SPN": "사이판",
+    "JNB": "요하네스버그", "CAI": "카이로", "ADD": "아디스아바바"
+};
+
+const GDS_AIRLINE_CODE_MAP = {
+    "KE": "대한항공", "OZ": "아시아나항공", "7C": "제주항공", "LJ": "진에어", "TW": "티웨이항공", "RS": "에어서울", "BX": "에어부산", "ZE": "이스타항공",
+    "NH": "전일본공수(ANA)", "JL": "일본항공", "MM": "피치항공", "CA": "중국국제항공", "MU": "중국동방항공", "CZ": "중국남방항공", "CX": "캐세이퍼시픽",
+    "CI": "중화항공", "BR": "에바항공", "SQ": "싱가포르항공", "TG": "타이항공", "VN": "베트남항공", "VJ": "비엣젯항공", "QH": "뱀부항공",
+    "PR": "필리핀항공", "MH": "말레이시아항공", "GA": "가루다인도네시아항공", "EK": "에미레이트항공", "QR": "카타르항공", "EY": "에티하드항공", "SV": "사우디아항공", "TK": "터키항공",
+    "AA": "아메리칸항공", "UA": "유나이티드항공", "DL": "델타항공", "HA": "하와이안항공", "AS": "알래스카항공", "AC": "에어캐나다", "AM": "아에로멕시코",
+    "AF": "에어프랑스", "KL": "KLM네덜란드항공", "BA": "영국항공", "VS": "버진애틀랜틱", "LH": "루프트한자", "AZ": "알리탈리아(ITA)", "IB": "이베리아항공", "LX": "스위스국제항공", "AY": "핀에어", "SU": "아에로플로트",
+    "QF": "콴타스항공", "NZ": "에어뉴질랜드"
+};
+
+function parseGdsTextLines(gdsText) {
+    const lines = String(gdsText || '').split(/\r?\n/);
+    const parsedFlights = [];
+    const monthMap = { JAN: 0, FEB: 1, MAR: 2, APR: 3, MAY: 4, JUN: 5, JUL: 6, AUG: 7, SEP: 8, OCT: 9, NOV: 10, DEC: 11 };
+    const currentYear = new Date().getFullYear();
+    const flightRegex = /(?<airline>[A-Z0-9]{2})\s*(?<flightNo>\d{3,5}).*?(?<depDate>\d{1,2}[A-Z]{3}).*?(?<depCity>[A-Z]{3})(?<arrCity>[A-Z]{3}).*?(?<depTime>\d{4})\s+(?<arrTime>\d{4})/i;
+
+    lines.forEach(rawLine => {
+        const line = rawLine.trim().toUpperCase();
+        if (!line) return;
+        const match = line.match(flightRegex);
+        if (!match || !match.groups) return;
+        const g = match.groups;
+        const airlineCode = g.airline;
+        const day = parseInt(g.depDate.slice(0, -3), 10);
+        const mon = monthMap[g.depDate.slice(-3)] ?? 0;
+        const depDateObj = new Date(currentYear, mon, day);
+        const arrDateObj = new Date(depDateObj);
+        if (parseInt(g.arrTime, 10) < parseInt(g.depTime, 10)) {
+            arrDateObj.setDate(arrDateObj.getDate() + 1);
+        }
+        const fmtDate = (d) => `${String(d.getMonth() + 1).padStart(2, '0')}월 ${String(d.getDate()).padStart(2, '0')}일`;
+        parsedFlights.push({
+            airlineCode,
+            airlineName: GDS_AIRLINE_CODE_MAP[airlineCode] || airlineCode,
+            flightNum: `${airlineCode} ${g.flightNo}`,
+            depDate: fmtDate(depDateObj),
+            originCity: GDS_CITY_CODE_MAP[g.depCity] || g.depCity,
+            depTime: `${g.depTime.slice(0, 2)}:${g.depTime.slice(2)}`,
+            arrDate: fmtDate(arrDateObj),
+            destCity: GDS_CITY_CODE_MAP[g.arrCity] || g.arrCity,
+            arrTime: `${g.arrTime.slice(0, 2)}:${g.arrTime.slice(2)}`
+        });
+    });
+    return parsedFlights;
+}
+
 function openGdsParserWindow() {
-    const gdsUrl = `${window.location.origin}${getAppBasePath()}gds_parser/gds_parser.html`;
-    window.open(gdsUrl, 'GDS_Parser', `width=800,height=500,top=${(screen.height / 2) - 250},left=${(screen.width / 2) - 400}`);
+    let modal = document.getElementById('inPageGdsParserModal');
+    if (modal) modal.remove();
+
+    let defaultPnrText = '';
+    if (activeGroupId) {
+        const activeGroupEl = document.getElementById(`group-content-${activeGroupId}`);
+        const firstPnr = activeGroupEl?.querySelector('.pnr-pane textarea')?.value?.trim();
+        if (firstPnr) defaultPnrText = firstPnr;
+    }
+
+    modal = document.createElement('div');
+    modal.id = 'inPageGdsParserModal';
+    modal.setAttribute('data-local-transient', 'true');
+    modal.className = 'fixed inset-0 bg-gray-900/60 flex items-center justify-center z-[1100] p-4';
+    modal.innerHTML = `
+        <div class="bg-white rounded-xl shadow-2xl w-full max-w-3xl p-6">
+            <div class="flex items-center justify-between mb-3">
+                <h3 class="text-lg font-bold text-gray-800">GDS 항공 스케줄 파싱</h3>
+                <button type="button" id="gdsModalCloseIconBtn" class="text-gray-400 hover:text-gray-600 text-2xl leading-none">&times;</button>
+            </div>
+            <p class="text-xs text-gray-600 mb-3">GDS 항공 텍스트를 붙여넣고 <b>파싱하여 적용</b>(또는 <kbd class="px-1 py-0.5 bg-gray-100 border rounded">Ctrl+Enter</kbd>)을 누르면 현재 견적의 항공 스케줄에 즉시 추가됩니다.</p>
+            <textarea id="inPageGdsInput" rows="9" class="w-full px-3 py-2 border border-gray-300 rounded-md font-mono text-xs focus:outline-none focus:border-indigo-500" placeholder="6  KE 467 U 13JUN 5 ICNCXR HK5 2000 2305 13JUN E KE/5IKQC5&#10;7  KE 468 Q 17JUN 2 CXRICN HK5 0020 0725 17JUN E KE/5IKQC5"></textarea>
+            <div class="mt-4 flex items-center justify-between gap-2">
+                <button type="button" id="gdsModalLoadFromPnrBtn" class="btn btn-sm btn-outline text-xs"><i class="fas fa-paste mr-1"></i>좌측 PNR 칸에서 가져오기</button>
+                <div class="flex items-center gap-2">
+                    <button type="button" id="gdsModalCancelBtn" class="btn btn-sm btn-secondary">취소</button>
+                    <button type="button" id="gdsModalApplyBtn" class="btn btn-sm btn-primary"><i class="fas fa-check mr-1"></i>파싱하여 적용</button>
+                </div>
+            </div>
+        </div>
+    `;
+    document.body.appendChild(modal);
+
+    const textarea = modal.querySelector('#inPageGdsInput');
+    if (defaultPnrText) textarea.value = defaultPnrText;
+    requestAnimationFrame(() => {
+        textarea.focus();
+        if (defaultPnrText) textarea.select();
+    });
+
+    const closeModal = () => {
+        document.removeEventListener('keydown', onKey);
+        modal.remove();
+    };
+    const applyGds = () => {
+        const raw = textarea.value.trim();
+        if (!raw) {
+            showToastMessage('GDS 텍스트를 입력해주세요.', true);
+            textarea.focus();
+            return;
+        }
+        const parsedFlights = parseGdsTextLines(raw);
+        if (parsedFlights.length === 0) {
+            showToastMessage('유효한 항공 정보를 파싱하지 못했습니다. GDS 텍스트 형식을 확인해주세요.', true);
+            textarea.focus();
+            return;
+        }
+        addFlightsFromParser(parsedFlights);
+        closeModal();
+    };
+    const onKey = (e) => {
+        if (e.key === 'Escape') closeModal();
+        else if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+            e.preventDefault();
+            applyGds();
+        }
+    };
+    document.addEventListener('keydown', onKey);
+    modal.addEventListener('click', (e) => {
+        if (e.target === modal) closeModal();
+    });
+    modal.querySelector('#gdsModalCloseIconBtn').addEventListener('click', closeModal);
+    modal.querySelector('#gdsModalCancelBtn').addEventListener('click', closeModal);
+    modal.querySelector('#gdsModalApplyBtn').addEventListener('click', applyGds);
+    modal.querySelector('#gdsModalLoadFromPnrBtn').addEventListener('click', () => {
+        const activeGroupEl = activeGroupId ? document.getElementById(`group-content-${activeGroupId}`) : null;
+        const pnrTexts = activeGroupEl
+            ? Array.from(activeGroupEl.querySelectorAll('.pnr-pane textarea')).map(el => el.value.trim()).filter(Boolean)
+            : [];
+        if (pnrTexts.length === 0) {
+            showToastMessage('좌측 PNR 입력칸에 텍스트가 없습니다.', true);
+            return;
+        }
+        textarea.value = pnrTexts.join('\n');
+        textarea.focus();
+        showToastMessage('좌측 PNR 텍스트를 불러왔습니다.');
+    });
 }
 
 function syncGroupUIToData(groupId) {
@@ -2485,6 +3210,11 @@ function syncGroupUIToData(groupId) {
             originalInputs.forEach((originalInput, index) => {
                 if (clonedInputs[index]) {
                     clonedInputs[index].setAttribute('value', originalInput.value);
+                    if (originalInput.dataset.formula) {
+                        clonedInputs[index].setAttribute('data-formula', originalInput.dataset.formula);
+                    } else {
+                        clonedInputs[index].removeAttribute('data-formula');
+                    }
                 }
             });
 
@@ -2615,25 +3345,39 @@ async function saveFile(isSaveAs = false, clickedButton = null) {
                 suggestedFileName = `견적서_${new Date().toISOString().slice(0, 10).replace(/-/g, '')}.html`;
             }
             
-            const newHandle = await window.showSaveFilePicker({
-                suggestedName: suggestedFileName,
-                types: [{ description: 'HTML 파일', accept: { 'text/html': ['.html'] } }]
-            });
-            const writableStream = await newHandle.createWritable();
-            await writableStream.write(blob);
-            await writableStream.close();
-            
-            // 세션과 전역 핸들 모두 업데이트
-            if (currentSession) {
-                currentSession.fileHandle = newHandle;
-                currentSession.displayName = newHandle.name;
-                updateFileTabUI(currentSession.fileId);
+            let newHandle = null;
+            if (typeof window.showSaveFilePicker === 'function') {
+                try {
+                    newHandle = await window.showSaveFilePicker({
+                        suggestedName: suggestedFileName,
+                        types: [{ description: 'HTML 파일', accept: { 'text/html': ['.html'] } }]
+                    });
+                } catch (pickerErr) {
+                    if (pickerErr.name === 'AbortError') throw pickerErr;
+                    console.warn('showSaveFilePicker 실패, 다운로드 저장으로 전환:', pickerErr);
+                }
             }
-            currentFileHandle = newHandle;
-            document.title = newHandle.name;
-            showToastMessage('파일이 성공적으로 저장되었습니다.');
-            await saveFileHandle(newHandle.name, newHandle);
-            if (currentSession) currentSession.markClean();
+            if (newHandle) {
+                const writableStream = await newHandle.createWritable();
+                await writableStream.write(blob);
+                await writableStream.close();
+                
+                // 세션과 전역 핸들 모두 업데이트
+                if (currentSession) {
+                    currentSession.fileHandle = newHandle;
+                    currentSession.displayName = newHandle.name;
+                    updateFileTabUI(currentSession.fileId);
+                }
+                currentFileHandle = newHandle;
+                document.title = newHandle.name;
+                showToastMessage('파일이 성공적으로 저장되었습니다.');
+                await saveFileHandle(newHandle.name, newHandle);
+                if (currentSession) currentSession.markClean();
+            } else {
+                downloadQuoteBlob(blob, suggestedFileName);
+                showToastMessage('파일이 다운로드로 저장되었습니다.');
+                if (currentSession) currentSession.markClean();
+            }
         } else {
             const writableStream = await sessionFileHandle.createWritable();
             await writableStream.write(blob);
@@ -2650,34 +3394,95 @@ async function saveFile(isSaveAs = false, clickedButton = null) {
         if (clickedButton) { clickedButton.innerHTML = originalBtnHTML; }
     }
 }
-async function loadFile() {
-    try {
-        const [fileHandle] = await window.showOpenFilePicker({ types: [{ description: 'HTML 파일', accept: { 'text/html': ['.html'] } }] });
-        
-        // 무조건 새 탭에서 열기
-        await loadFileInNewTab(fileHandle);
-    } catch (err) {
-        if (err.name !== 'AbortError') { console.error('파일 열기 실패:', err); showToastMessage('파일을 열지 못했습니다.', true); }
-    }
+
+function downloadQuoteBlob(blob, fileName) {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = fileName;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-async function loadFileInCurrentTab(fileHandle) {
+let boundLoadFileInput = null;
+
+function ensureLoadFileInput() {
+    let input = document.getElementById('loadFile');
+    if (!input) {
+        input = document.createElement('input');
+        input.type = 'file';
+        input.id = 'loadFile';
+        input.accept = '.html,.htm,text/html';
+        input.className = 'hidden';
+        input.style.display = 'none';
+        document.body.appendChild(input);
+    }
+    // document.cloneNode(true) 저장본에서 리스너 누락을 막기 위해 DOM 속성 대신 참조로 바인딩 추적
+    if (boundLoadFileInput !== input) {
+        boundLoadFileInput = input;
+        input.addEventListener('change', async (event) => {
+            const file = event.target.files && event.target.files[0];
+            event.target.value = '';
+            if (file) {
+                await loadFileInNewTab(file);
+            }
+        });
+    }
+    return input;
+}
+
+async function loadFile() {
+    if (typeof window.showOpenFilePicker === 'function') {
+        try {
+            const [fileHandle] = await window.showOpenFilePicker({
+                types: [{ description: 'HTML 파일', accept: { 'text/html': ['.html', '.htm'] } }]
+            });
+            await loadFileInNewTab(fileHandle);
+            return;
+        } catch (err) {
+            if (err.name === 'AbortError') return;
+            console.warn('showOpenFilePicker 실패, 기본 파일 선택으로 전환:', err);
+        }
+    }
+    const input = ensureLoadFileInput();
+    input.value = '';
+    input.click();
+}
+
+async function readQuoteFile(fileOrHandle) {
+    const isHandle = Boolean(fileOrHandle && typeof fileOrHandle.getFile === 'function');
+    const file = isHandle ? await fileOrHandle.getFile() : fileOrHandle;
+    if (!file) return null;
+    const contents = await file.text();
+    const parser = new DOMParser();
+    const doc = parser.parseFromString(contents, 'text/html');
+    const restoredDataScript = doc.getElementById('restored-data');
+    if (!restoredDataScript || !restoredDataScript.textContent || !restoredDataScript.textContent.trim()) {
+        return { isHandle, file, restoredData: null };
+    }
+    return {
+        isHandle,
+        file,
+        restoredData: JSON.parse(restoredDataScript.textContent)
+    };
+}
+
+async function loadFileInCurrentTab(fileOrHandle) {
     try {
-        // 파일 읽기
-        const file = await fileHandle.getFile();
-        const contents = await file.text();
-        const parser = new DOMParser();
-        const doc = parser.parseFromString(contents, 'text/html');
-        const restoredDataScript = doc.getElementById('restored-data');
+        const parsed = await readQuoteFile(fileOrHandle);
+        if (!parsed) return;
+        const { isHandle, file, restoredData } = parsed;
         
-        if (restoredDataScript && restoredDataScript.textContent) {
+        if (restoredData) {
             // 현재 세션 업데이트
             const currentSession = getCurrentSession();
             if (currentSession) {
                 // 파일명에서 확장자 제거하여 탭 이름 업데이트
-                const fileName = fileHandle.name.replace(/\.[^/.]+$/, "");
+                const fileName = file.name.replace(/\.[^/.]+$/, "");
                 currentSession.displayName = fileName;
-                currentSession.fileHandle = fileHandle;
+                currentSession.fileHandle = isHandle ? fileOrHandle : null;
                 
                 // 파일 탭 UI 업데이트
                 const currentTab = document.querySelector(`[data-file-id="${currentFileId}"]`);
@@ -2689,34 +3494,27 @@ async function loadFileInCurrentTab(fileHandle) {
                 }
                 
                 // 파일 데이터 복원
-                try {
-                    const restoredData = JSON.parse(restoredDataScript.textContent);
-                    
-                    // 현재 세션 데이터 업데이트
-                    currentSession.quoteGroupsData = restoredData.quoteGroupsData || {};
-                    currentSession.groupCounter = restoredData.groupCounter || 0;
-                    currentSession.activeGroupId = restoredData.activeGroupId;
-                    currentSession.memoText = restoredData.memoText || '';
-                    currentSession.memoTabs = Array.isArray(restoredData.memoTabs) ? JSON.parse(JSON.stringify(restoredData.memoTabs)) : [];
-                    currentSession.activeMemoTabId = restoredData.activeMemoTabId || null;
-                    currentSession.customerInfo = restoredData.customerInfo || [];
-                    ensureMemoTabsForSession(currentSession, currentSession.memoText || '');
-                    
-                    // 전역 변수도 업데이트 (호환성을 위해)
-                    quoteGroupsData = currentSession.quoteGroupsData;
-                    groupCounter = currentSession.groupCounter;
-                    activeGroupId = currentSession.activeGroupId;
-                    
-                    // UI 상태 복원
-                    currentSession.restoreUIState();
-                    
-                    showToastMessage(`'${fileName}' 파일을 현재 탭에 로드했습니다.`);
-                    
-                    // 파일 핸들 저장
-                    await saveFileHandle(fileHandle.name, fileHandle);
-                } catch (e) {
-                    console.error("데이터 파싱 실패:", e);
-                    showToastMessage("파일 데이터를 처리하는 중 오류가 발생했습니다.", true);
+                currentSession.quoteGroupsData = restoredData.quoteGroupsData || {};
+                currentSession.groupCounter = restoredData.groupCounter || 0;
+                currentSession.activeGroupId = restoredData.activeGroupId;
+                currentSession.memoText = restoredData.memoText || '';
+                currentSession.memoTabs = Array.isArray(restoredData.memoTabs) ? JSON.parse(JSON.stringify(restoredData.memoTabs)) : [];
+                currentSession.activeMemoTabId = restoredData.activeMemoTabId || null;
+                currentSession.customerInfo = restoredData.customerInfo || [];
+                ensureMemoTabsForSession(currentSession, currentSession.memoText || '');
+                
+                // 전역 변수도 업데이트 (호환성을 위해)
+                quoteGroupsData = currentSession.quoteGroupsData;
+                groupCounter = currentSession.groupCounter;
+                activeGroupId = currentSession.activeGroupId;
+                
+                // UI 상태 복원
+                currentSession.restoreUIState();
+                
+                showToastMessage(`'${fileName}' 파일을 현재 탭에 로드했습니다.`);
+                
+                if (isHandle) {
+                    await saveFileHandle(file.name, fileOrHandle);
                 }
             }
         } else {
@@ -2728,18 +3526,15 @@ async function loadFileInCurrentTab(fileHandle) {
     }
 }
 
-async function loadFileInNewTab(fileHandle) {
+async function loadFileInNewTab(fileOrHandle) {
     try {
-        // 파일 읽기
-        const file = await fileHandle.getFile();
-        const contents = await file.text();
-        const parser = new DOMParser();
-        const doc = parser.parseFromString(contents, 'text/html');
-        const restoredDataScript = doc.getElementById('restored-data');
+        const parsed = await readQuoteFile(fileOrHandle);
+        if (!parsed) return;
+        const { isHandle, file, restoredData } = parsed;
         
-        if (restoredDataScript && restoredDataScript.textContent) {
+        if (restoredData) {
             // 파일명에서 확장자 제거
-            const fileName = fileHandle.name.replace(/\.[^/.]+$/, "");
+            const fileName = file.name.replace(/\.[^/.]+$/, "");
             
             // 새 파일탭 생성
             const newFileId = createNewFileTab(fileName);
@@ -2747,14 +3542,7 @@ async function loadFileInNewTab(fileHandle) {
             // 파일 핸들 연결
             const session = filesManager.get(newFileId);
             if (session) {
-                session.fileHandle = fileHandle;
-            }
-            
-            // 파일 데이터 복원
-            try {
-                const restoredData = JSON.parse(restoredDataScript.textContent);
-                
-                // 현재 세션 데이터 업데이트
+                session.fileHandle = isHandle ? fileOrHandle : null;
                 session.quoteGroupsData = restoredData.quoteGroupsData || {};
                 session.groupCounter = restoredData.groupCounter || 0;
                 session.activeGroupId = restoredData.activeGroupId;
@@ -2768,17 +3556,19 @@ async function loadFileInNewTab(fileHandle) {
                 quoteGroupsData = session.quoteGroupsData;
                 groupCounter = session.groupCounter;
                 activeGroupId = session.activeGroupId;
-                
-                // 전체 UI 상태 복원 (견적 그룹과 오른쪽 패널 포함)
-                restoreState(restoredData);
-                
-                showToastMessage(`'${fileName}' 파일을 새 탭에 로드했습니다.`);
-                
-                // 파일 핸들 저장
-                await saveFileHandle(fileHandle.name, fileHandle);
-            } catch (e) {
-                console.error("데이터 파싱 실패:", e);
-                showToastMessage("파일 데이터를 처리하는 중 오류가 발생했습니다.", true);
+            }
+            
+            // 전체 UI 상태 복원 (견적 그룹과 오른쪽 패널 포함)
+            restoreState(restoredData);
+            if (session) {
+                session.activeGroupId = activeGroupId;
+                session.groupCounter = groupCounter;
+            }
+            
+            showToastMessage(`'${fileName}' 파일을 새 탭에 로드했습니다.`);
+            
+            if (isHandle) {
+                await saveFileHandle(file.name, fileOrHandle);
             }
         } else {
             showToastMessage('유효한 데이터가 포함된 견적서 파일이 아닙니다.', true);
@@ -3107,7 +3897,7 @@ function createGroupUI(groupId) {
     tabEl.className = 'quote-tab';
     tabEl.dataset.groupId = groupId;
     const groupName = quoteGroupsData[groupId]?.name || `견적 ${groupId}`;
-    tabEl.innerHTML = `<span title="더블클릭하여 수정 가능">${groupName}</span><button type="button" class="close-tab-btn" title="탭 닫기">×</button>`;
+    tabEl.innerHTML = `<span title="더블클릭하여 수정 가능">${escapeHtml(groupName)}</span><button type="button" class="close-tab-btn" title="탭 닫기">×</button>`;
     tabsContainer.appendChild(tabEl);
     tabEl.addEventListener('click', e => { if (e.target.tagName !== 'BUTTON') switchTab(groupId); });
     tabEl.querySelector('.close-tab-btn').addEventListener('click', () => deleteGroup(groupId));
@@ -3378,7 +4168,13 @@ function makeEditable(element, inputType, onBlurCallback) {
     const currentText = element.textContent;
     const input = document.createElement('input');
     input.type = inputType;
-    input.value = inputType === 'number' ? parseInt(currentText.replace(/,/g, ''), 10) || 0 : currentText;
+    if (inputType === 'number') {
+        input.min = '0';
+        input.step = '1';
+        input.value = Math.max(0, parseInt(currentText.replace(/,/g, ''), 10) || 0);
+    } else {
+        input.value = currentText;
+    }
     input.className = 'person-type-input w-full bg-yellow-100 text-center';
     element.style.display = 'none';
     element.parentNode.insertBefore(input, element.nextSibling);
@@ -3386,12 +4182,18 @@ function makeEditable(element, inputType, onBlurCallback) {
     input.select();
 
     const finishEditing = () => {
-        element.textContent = input.value;
+        if (inputType === 'number') {
+            const safeInt = Math.max(0, parseInt(String(input.value).replace(/,/g, ''), 10) || 0);
+            element.textContent = String(safeInt);
+        } else {
+            element.textContent = input.value;
+        }
         element.style.display = '';
         if (input.parentNode) {
             input.parentNode.removeChild(input);
         }
         if (onBlurCallback) onBlurCallback();
+        updateCurrentSession();
         delete element.dataset.editing;
     };
 
@@ -3430,10 +4232,11 @@ function addPersonTypeColumn(calcContainer, typeName = '성인', count = 1) {
     const headerRow = table.querySelector('thead .header-row');
     const colIndex = headerRow.cells.length;
     const headerCell = document.createElement('th');
-    headerCell.innerHTML = `<div class="relative"><span class="person-type-name-span" title="더블클릭하여 수정 가능">${typeName}</span><button type="button" class="remove-col-btn" title="이 항목 삭제"><i class="fas fa-times"></i></button></div>`;
+    headerCell.innerHTML = `<div class="relative"><span class="person-type-name-span" title="더블클릭하여 수정 가능">${escapeHtml(typeName)}</span><button type="button" class="remove-col-btn" title="이 항목 삭제"><i class="fas fa-times"></i></button></div>`;
     headerRow.appendChild(headerCell);
     const countCell = document.createElement('th');
-    countCell.innerHTML = `<span class="person-count-span" title="더블클릭하여 수정 가능">${count}</span>`;
+    const safeCount = Math.max(0, parseInt(count, 10) || 0);
+    countCell.innerHTML = `<span class="person-count-span" title="더블클릭하여 수정 가능">${safeCount}</span>`;
     table.querySelector('thead .count-row').appendChild(countCell);
     table.querySelectorAll('tbody tr').forEach(tr => {
         const rowId = tr.dataset.rowId;
@@ -3456,7 +4259,7 @@ function addDynamicCostRow(calcContainer, label = '신규 항목') {
     const insertionIndex = Array.from(tbody.rows).indexOf(buttonRow);
     const newRow = tbody.insertRow(insertionIndex);
     newRow.dataset.rowId = rowId;
-    newRow.insertCell(0).innerHTML = `<div class="flex items-center"><button type="button" class="dynamic-row-delete-btn"><i class="fas fa-trash-alt"></i></button><span class="dynamic-row-label-span ml-2" title="더블클릭하여 수정 가능">${label}</span></div>`;
+    newRow.insertCell(0).innerHTML = `<div class="flex items-center"><button type="button" class="dynamic-row-delete-btn"><i class="fas fa-trash-alt"></i></button><span class="dynamic-row-label-span ml-2" title="더블클릭하여 수정 가능">${escapeHtml(label)}</span></div>`;
     for (let i = 1; i < numCols; i++) { newRow.insertCell(i).innerHTML = getCellContent(rowId, i, 'costInput'); }
     
     calculateAll(calcContainer);
@@ -3496,17 +4299,19 @@ function calculateAll(calcContainer) {
     
     for (let i = 1; i < headerRow.cells.length; i++) {
         const countCell = table.querySelector(`.count-row th:nth-child(${i + 1})`);
-        const count = countCell ? parseInt(countCell.textContent.replace(/,/g, ''), 10) || 0 : 0;
+        const count = Math.max(0, countCell ? parseInt(countCell.textContent.replace(/,/g, ''), 10) || 0 : 0);
         let netCost = 0;
 
         table.querySelectorAll(`tbody tr td:nth-child(${i + 1}) .cost-item`).forEach(input => {
             const expression = input.dataset.formula || input.value;
-            netCost += evaluateMath(expression);
+            const val = evaluateMath(expression);
+            netCost += Number.isFinite(val) ? val : 0;
         });
 
         const salesPriceInput = table.querySelector(`tbody tr td:nth-child(${i + 1}) .sales-price`);
         const salesPriceExpression = salesPriceInput ? (salesPriceInput.dataset.formula || salesPriceInput.value) : '0';
-        const salesPrice = evaluateMath(salesPriceExpression);
+        const rawSalesPrice = evaluateMath(salesPriceExpression);
+        const salesPrice = Number.isFinite(rawSalesPrice) ? rawSalesPrice : 0;
 
         const profitPerPerson = salesPrice - netCost;
         const profitMargin = salesPrice > 0 ? (profitPerPerson / salesPrice) : 0;
@@ -3533,7 +4338,7 @@ function createFlightSubgroup(container, subgroupData, groupId) {
     const subGroupDiv = document.createElement('div');
     subGroupDiv.className = 'dynamic-section flight-schedule-subgroup';
     subGroupDiv.id = subgroupData.id;
-    subGroupDiv.innerHTML = `<button type="button" class="delete-dynamic-section-btn" title="삭제"><i class="fas fa-trash-alt"></i></button><div class="mb-2"><input type="text" class="w-full flex-grow px-3 py-2 border rounded-md shadow-sm" placeholder="항공사" title="클릭하여 수정 가능" value="${subgroupData.title || ''}"></div><div class="overflow-x-auto"><table class="flight-schedule-table"><thead><tr><th>편명</th><th>출발일</th><th>출발지</th><th>출발시간</th><th>도착일</th><th>도착지</th><th>도착시간</th><th style="width: 50px;"></th></tr></thead><tbody></tbody></table></div><div class="add-row-btn-container pt-2"><button type="button" class="add-row-btn"><i class="fas fa-plus mr-1"></i></button></div>`;
+    subGroupDiv.innerHTML = `<button type="button" class="delete-dynamic-section-btn" title="삭제"><i class="fas fa-trash-alt"></i></button><div class="mb-2"><input type="text" class="w-full flex-grow px-3 py-2 border rounded-md shadow-sm" placeholder="항공사" title="클릭하여 수정 가능" value="${escapeHtml(subgroupData.title || '')}"></div><div class="overflow-x-auto"><table class="flight-schedule-table"><thead><tr><th>편명</th><th>출발일</th><th>출발지</th><th>출발시간</th><th>도착일</th><th>도착지</th><th>도착시간</th><th style="width: 50px;"></th></tr></thead><tbody></tbody></table></div><div class="add-row-btn-container pt-2"><button type="button" class="add-row-btn"><i class="fas fa-plus mr-1"></i></button></div>`;
     const tbody = subGroupDiv.querySelector('tbody');
     subgroupData.rows.forEach(rowData => addFlightRow(tbody, rowData, subgroupData));
     
@@ -3542,20 +4347,20 @@ function createFlightSubgroup(container, subgroupData, groupId) {
 function addFlightRow(tbody, rowData, subgroupData) {
     const tr = document.createElement('tr');
     const fields = [{ key: 'flightNum', placeholder: 'ZE561' }, { key: 'depDate', placeholder: '07/09' }, { key: 'originCity', placeholder: 'ICN' }, { key: 'depTime', placeholder: '20:55' }, { key: 'arrDate', placeholder: '07/09' }, { key: 'destCity', placeholder: 'CXR' }, { key: 'arrTime', placeholder: '23:55' }];
-    tr.innerHTML = fields.map(f => `<td><span class="flight-schedule-cell" data-field="${f.key}" data-placeholder="${f.placeholder}" contenteditable="true" title="클릭하여 수정 가능">${rowData[f.key] || ''}</span></td>`).join('') + `<td class="text-center"><button type="button" class="delete-row-btn" title="삭제"><i class="fas fa-trash"></i></button></td>`;
+    tr.innerHTML = fields.map(f => `<td><span class="flight-schedule-cell" data-field="${f.key}" data-placeholder="${f.placeholder}" contenteditable="true" title="클릭하여 수정 가능">${escapeHtml(rowData[f.key] || '')}</span></td>`).join('') + `<td class="text-center"><button type="button" class="delete-row-btn" title="삭제"><i class="fas fa-trash"></i></button></td>`;
     tbody.appendChild(tr);
 }
 function generateInclusionExclusionInlineHtml(inclusionText, exclusionText) { 
-    const i = inclusionText ? inclusionText.replace(/\n/g, '<br>') : ''; 
-    const e = exclusionText ? exclusionText.replace(/\n/g, '<br>') : ''; 
+    const i = inclusionText ? escapeHtml(inclusionText).replace(/\n/g, '<br>') : ''; 
+    const e = exclusionText ? escapeHtml(exclusionText).replace(/\n/g, '<br>') : ''; 
     return `<table style="width:100%;border-collapse:collapse;font-family:sans-serif;font-size:12px"><tbody><tr><td style="vertical-align:top;width:50%;padding-right:10px"><h3 style="font-size:16px;font-weight:600;margin-bottom:8px">포함</h3><div style="padding:8px;border:1px solid #eee;min-height:100px">${i}</div></td><td style="vertical-align:top;width:50%;padding-left:10px"><h3 style="font-size:16px;font-weight:600;margin-bottom:8px">불포함</h3><div style="padding:8px;border:1px solid #eee;min-height:100px">${e}</div></td></tr></tbody></table>`; 
 }
 function generateFlightScheduleInlineHtml(flightData) { 
     let html = ''; 
     if(flightData) {
         flightData.forEach(subgroup => { 
-            html += `<h4 style="font-size:14px;font-weight:600;margin-bottom:8px">${subgroup.title || '항공 스케줄'}</h4><table style="width:100%;border-collapse:collapse;font-family:sans-serif;font-size:12px;margin-bottom:16px"><thead><tr style="background-color:#f9fafb"><th style="border:1px solid #ddd;padding:8px;text-align:left">편명</th><th style="border:1px solid #ddd;padding:8px;text-align:left">출발일</th><th style="border:1px solid #ddd;padding:8px;text-align:left">출발지</th><th style="border:1px solid #ddd;padding:8px;text-align:left">출발시간</th><th style="border:1px solid #ddd;padding:8px;text-align:left">도착일</th><th style="border:1px solid #ddd;padding:8px;text-align:left">도착지</th><th style="border:1px solid #ddd;padding:8px;text-align:left">도착시간</th></tr></thead><tbody>`; 
-            subgroup.rows.forEach(row => { html += `<tr><td style="border:1px solid #ddd;padding:8px">${row.flightNum || ''}</td><td style="border:1px solid #ddd;padding:8px">${row.depDate || ''}</td><td style="border:1px solid #ddd;padding:8px">${row.originCity || ''}</td><td style="border:1px solid #ddd;padding:8px">${row.depTime || ''}</td><td style="border:1px solid #ddd;padding:8px">${row.arrDate || ''}</td><td style="border:1px solid #ddd;padding:8px">${row.destCity || ''}</td><td style="border:1px solid #ddd;padding:8px">${row.arrTime || ''}</td></tr>`; }); 
+            html += `<h4 style="font-size:14px;font-weight:600;margin-bottom:8px">${escapeHtml(subgroup.title || '항공 스케줄')}</h4><table style="width:100%;border-collapse:collapse;font-family:sans-serif;font-size:12px;margin-bottom:16px"><thead><tr style="background-color:#f9fafb"><th style="border:1px solid #ddd;padding:8px;text-align:left">편명</th><th style="border:1px solid #ddd;padding:8px;text-align:left">출발일</th><th style="border:1px solid #ddd;padding:8px;text-align:left">출발지</th><th style="border:1px solid #ddd;padding:8px;text-align:left">출발시간</th><th style="border:1px solid #ddd;padding:8px;text-align:left">도착일</th><th style="border:1px solid #ddd;padding:8px;text-align:left">도착지</th><th style="border:1px solid #ddd;padding:8px;text-align:left">도착시간</th></tr></thead><tbody>`; 
+            subgroup.rows.forEach(row => { html += `<tr><td style="border:1px solid #ddd;padding:8px">${escapeHtml(row.flightNum || '')}</td><td style="border:1px solid #ddd;padding:8px">${escapeHtml(row.depDate || '')}</td><td style="border:1px solid #ddd;padding:8px">${escapeHtml(row.originCity || '')}</td><td style="border:1px solid #ddd;padding:8px">${escapeHtml(row.depTime || '')}</td><td style="border:1px solid #ddd;padding:8px">${escapeHtml(row.arrDate || '')}</td><td style="border:1px solid #ddd;padding:8px">${escapeHtml(row.destCity || '')}</td><td style="border:1px solid #ddd;padding:8px">${escapeHtml(row.arrTime || '')}</td></tr>`; }); 
             html += `</tbody></table>`; 
         }); 
     }
@@ -3566,7 +4371,7 @@ function createPriceSubgroup(container, subgroupData, groupId) {
     const subGroupDiv = document.createElement('div');
     subGroupDiv.className = 'dynamic-section price-subgroup';
     subGroupDiv.id = subgroupData.id;
-    subGroupDiv.innerHTML = `<button type="button" class="delete-dynamic-section-btn" title="삭제"><i class="fas fa-trash-alt"></i></button><input type="text" class="w-full flex-grow px-3 py-2 border rounded-md shadow-sm mb-2 price-subgroup-title" placeholder="견적설명" title="클릭하여 수정 가능" value="${subgroupData.title || ''}"><table class="price-table"><thead><tr><th style="width:25%">내역</th><th>1인당금액</th><th>인원</th><th>총금액</th><th style="width:30%">비고</th><th style="width:50px"></th></tr></thead><tbody></tbody><tfoot><tr><td colspan="3" class="text-right font-bold pr-2">총 합계</td><td class="grand-total">0</td><td colspan="2"><button type="button" class="add-row-btn"><i class="fas fa-plus mr-1"></i></button></td></tr></tfoot></table>`;
+    subGroupDiv.innerHTML = `<button type="button" class="delete-dynamic-section-btn" title="삭제"><i class="fas fa-trash-alt"></i></button><input type="text" class="w-full flex-grow px-3 py-2 border rounded-md shadow-sm mb-2 price-subgroup-title" placeholder="견적설명" title="클릭하여 수정 가능" value="${escapeHtml(subgroupData.title || '')}"><table class="price-table"><thead><tr><th style="width:25%">내역</th><th>1인당금액</th><th>인원</th><th>총금액</th><th style="width:30%">비고</th><th style="width:50px"></th></tr></thead><tbody></tbody><tfoot><tr><td colspan="3" class="text-right font-bold pr-2">총 합계</td><td class="grand-total">0</td><td colspan="2"><button type="button" class="add-row-btn"><i class="fas fa-plus mr-1"></i></button></td></tr></tfoot></table>`;
     const tbody = subGroupDiv.querySelector('tbody');
     if (subgroupData.rows && subgroupData.rows.length > 0) {
         subgroupData.rows.forEach(rowData => addPriceRow(tbody, rowData, subgroupData, subGroupDiv, groupId));
@@ -3591,7 +4396,7 @@ function addPriceRow(tbody, rowData, subgroupData, subGroupDiv, groupId) {
                 (parseFloat(String(rowData[f.key]).replace(/,/g, '')) || 0).toLocaleString() : 
                 rowData[f.key]) : '';
         
-        return `<td><span class="price-table-cell text-${f.align}" data-field="${f.key}" data-placeholder="${f.placeholder}" ${f.readonly ? 'readonly' : 'contenteditable="true"'} title="${f.readonly ? '자동 계산됨' : '클릭하여 수정 가능'}">${value}</span></td>`;
+        return `<td><span class="price-table-cell text-${f.align}" data-field="${f.key}" data-placeholder="${f.placeholder}" ${f.readonly ? 'readonly' : 'contenteditable="true"'} title="${f.readonly ? '자동 계산됨' : '클릭하여 수정 가능'}">${escapeHtml(value)}</span></td>`;
     }).join('') + `<td><button type="button" class="delete-row-btn"><i class="fas fa-trash"></i></button></td>`;
     
     tbody.appendChild(tr);
@@ -3605,16 +4410,40 @@ function addPriceRow(tbody, rowData, subgroupData, subGroupDiv, groupId) {
         });
 
         if (field === 'price' || field === 'count') {
+            const numOpts = { allowNegative: field === 'price', allowDecimal: field === 'price' };
+            cell.addEventListener('paste', (e) => {
+                e.preventDefault();
+                const pasted = (e.clipboardData || window.clipboardData)?.getData('text/plain') || '';
+                const cleaned = extractNumericString(pasted, numOpts);
+                if (!cleaned) return;
+                const sel = window.getSelection();
+                if (sel && sel.rangeCount > 0) {
+                    const range = sel.getRangeAt(0);
+                    range.deleteContents();
+                    const textNode = document.createTextNode(cleaned);
+                    range.insertNode(textNode);
+                    range.setStartAfter(textNode);
+                    range.collapse(true);
+                    sel.removeAllRanges();
+                    sel.addRange(range);
+                } else {
+                    cell.textContent = cleaned;
+                }
+                rowData[field] = cell.textContent.trim();
+                updateRow();
+            });
             cell.addEventListener('blur', (e) => {
-                const numValue = parseFloat(e.target.textContent.replace(/,/g, '')) || 0;
+                const numValue = parseNumericValue(e.target.textContent, numOpts);
                 e.target.textContent = numValue.toLocaleString();
+                rowData[field] = e.target.textContent.trim();
+                updateRow();
             });
         }
     });
 
     function updateRow() {
-        const price = parseFloat(String(rowData.price).replace(/,/g, '')) || 0;
-        const count = parseInt(String(rowData.count).replace(/,/g, '')) || 0;
+        const price = parseNumericValue(rowData.price);
+        const count = parseInt(extractNumericString(rowData.count, { allowNegative: false, allowDecimal: false }), 10) || 0;
         const total = price * count;
         rowData.total = total;
         
@@ -3643,8 +4472,8 @@ function updateGrandTotal(subGroupDiv) {
         const countCell = row.querySelector('[data-field="count"]');
 
         if (priceCell && countCell) {
-            const price = parseFloat(priceCell.textContent.replace(/,/g, '')) || 0;
-            const count = parseInt(countCell.textContent.replace(/,/g, '')) || 0;
+            const price = parseNumericValue(priceCell.textContent);
+            const count = parseInt(extractNumericString(countCell.textContent, { allowNegative: false, allowDecimal: false }), 10) || 0;
             grandTotal += price * count;
         }
     });
@@ -3661,18 +4490,18 @@ function generatePriceInfoInlineHtml(priceData) {
     if (priceData) {
         priceData.forEach(subgroup => {
             if (subgroup.title) { 
-                html += `<h4 style="font-size:14px;font-weight:600;margin-bottom:8px; padding-left: 8px;">${subgroup.title}</h4>`; 
+                html += `<h4 style="font-size:14px;font-weight:600;margin-bottom:8px; padding-left: 8px;">${escapeHtml(subgroup.title)}</h4>`; 
             }
             html += `<table style="width:100%;border-collapse:collapse;font-family:sans-serif;font-size:12px;margin-bottom:16px"><thead><tr style="background-color:#f9fafb"><th style="border:1px solid #ddd;padding:8px;text-align:center">내역</th><th style="border:1px solid #ddd;padding:8px;text-align:center">1인당 금액</th><th style="border:1px solid #ddd;padding:8px;text-align:center">인원</th><th style="border:1px solid #ddd;padding:8px;text-align:center">총 금액</th><th style="border:1px solid #ddd;padding:8px;text-align:center">비고</th></tr></thead><tbody>`;
             
             let grandTotal = 0;
             subgroup.rows.forEach(row => { 
-                const p = parseFloat(String(row.price).replace(/,/g, '')) || 0; 
-                const c = parseInt(String(row.count).replace(/,/g, '')) || 0; 
+                const p = parseNumericValue(row.price);
+                const c = parseInt(extractNumericString(row.count, { allowNegative: false, allowDecimal: false }), 10) || 0;
                 const t = p * c; 
                 grandTotal += t;
                 
-                html += `<tr><td style="border:1px solid #ddd;padding:8px">${row.item || ''}</td><td style="border:1px solid #ddd;padding:8px;text-align:right">${p.toLocaleString()}</td><td style="border:1px solid #ddd;padding:8px;text-align:center">${c}</td><td style="border:1px solid #ddd;padding:8px;text-align:right">${t.toLocaleString()}</td><td style="border:1px solid #ddd;padding:8px">${row.remarks || ''}</td></tr>`; 
+                html += `<tr><td style="border:1px solid #ddd;padding:8px">${escapeHtml(row.item || '')}</td><td style="border:1px solid #ddd;padding:8px;text-align:right">${p.toLocaleString()}</td><td style="border:1px solid #ddd;padding:8px;text-align:center">${c}</td><td style="border:1px solid #ddd;padding:8px;text-align:right">${t.toLocaleString()}</td><td style="border:1px solid #ddd;padding:8px">${escapeHtml(row.remarks || '')}</td></tr>`; 
             });
             
             html += `</tbody><tfoot><tr style="font-weight:bold"><td colspan="3" style="border:1px solid #ddd;padding:8px;text-align:right">총 합계</td><td style="border:1px solid #ddd;padding:8px;text-align:right">${grandTotal.toLocaleString()}</td><td style="border:1px solid #ddd;padding:8px"></td></tr></tfoot></table>`;
@@ -4133,21 +4962,13 @@ function setupEventListeners() {
     contentsContainer.addEventListener('focusout', (event) => {
         const target = event.target;
         if (target.matches('.cost-item, .sales-price')) {
-            const rawValue = target.value.trim();
-            if (rawValue.startsWith('=')) {
-                target.dataset.formula = rawValue;
-                const result = evaluateMath(rawValue.substring(1));
-                target.value = isNaN(result) ? 'Error' : Math.round(result).toLocaleString('ko-KR');
-            } else {
-                delete target.dataset.formula;
-                const numericValue = parseFloat(rawValue.replace(/,/g, '')) || 0;
-                target.value = numericValue.toLocaleString('ko-KR');
-            }
-            const calcContainer = target.closest('.calculator-instance');
-            if (calcContainer) calculateAll(calcContainer);
+            handleCalcFieldFocusOut(target);
         } else if(target.matches('.flight-schedule-cell, .price-table-cell, .inclusion-text, .exclusion-text, .price-subgroup-title')) {
-            const groupId = target.closest('.calculation-group-content').id.split('-').pop();
-            syncGroupUIToData(groupId);
+            const groupId = target.closest('.calculation-group-content')?.id.split('-').pop();
+            if (groupId) {
+                syncGroupUIToData(groupId);
+                updateCurrentSession();
+            }
         }
     });
 
@@ -4179,7 +5000,8 @@ function setupEventListeners() {
     contentsContainer.addEventListener('dblclick', (event) => {
         if(event.target.matches('.sales-price')) {
             const expression = event.target.dataset.formula || event.target.value;
-            const calculatedValue = evaluateMath(expression).toString();
+            const res = evaluateMath(expression);
+            const calculatedValue = (Number.isFinite(res) ? Math.round(res) : 0).toString();
             copyToClipboard(calculatedValue, '상품가');
         } else if(event.target.matches('.copy-customer-info-btn')) {
              const inputElement = event.target.closest('div').querySelector('input');
@@ -4266,7 +5088,7 @@ function setupEventListeners() {
             switch (event.code) {
                 case 'F2': event.preventDefault(); document.getElementById('saveBtn').click(); break;
                 case 'F3': event.preventDefault(); document.getElementById('saveAsBtn').click(); break;
-                case 'F4': event.preventDefault(); document.querySelector('label[for="loadFile"]').click(); break;
+                case 'F4': event.preventDefault(); loadFile(); break;
             }
         }
         if (event.shiftKey) {
@@ -4283,6 +5105,7 @@ function setupEventListeners() {
 
 document.addEventListener('DOMContentLoaded', () => {
     initDB();
+    setupGdsMultiChannelReceiver();
 
     recentFilesModal = document.getElementById('recentFilesModal');
     recentFileSearchInput = document.getElementById('recentFileSearchInput');
@@ -4317,12 +5140,15 @@ document.addEventListener('DOMContentLoaded', () => {
             catch (e) { console.error("저장 데이터 파싱 실패:", e); restoredData = null; }
         }
         if (restoredData) { restoreState(restoredData); } 
-        else { initializeNewSession(); }
+        else if (!restoreFromAutosaveIfAvailable()) { initializeNewSession(); }
     }
     setupEventListeners();
 
-    // 페이지 이탈 시 저장되지 않은 변경사항 경고
+    window.addEventListener('pagehide', saveAutosaveSnapshot);
+
+    // 페이지 이탈 시 저장되지 않은 변경사항 경고 (자동 임시저장 병행)
     window.addEventListener('beforeunload', function(e) {
+        saveAutosaveSnapshot();
         var hasUnsaved = false;
         filesManager.forEach(function(s) { if (s.dirty) hasUnsaved = true; });
         if (hasUnsaved) {

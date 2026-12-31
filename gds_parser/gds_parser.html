@@ -127,9 +127,50 @@
             });
 
             if (parsedFlights.length > 0) {
-                if (window.opener && !window.opener.closed) {
-                    window.opener.addFlightsFromParser(parsedFlights);
-                    window.close();
+                const payload = { type: 'GDS_PARSED_FLIGHTS', ts: Date.now(), flights: parsedFlights };
+                let delivered = false;
+
+                try {
+                    if (window.opener && !window.opener.closed) {
+                        if (typeof window.opener.addFlightsFromParser === 'function') {
+                            window.opener.addFlightsFromParser(parsedFlights);
+                            delivered = true;
+                        } else if (window.opener.frames && window.opener.frames.length > 0) {
+                            for (let i = 0; i < window.opener.frames.length; i++) {
+                                try {
+                                    if (typeof window.opener.frames[i].addFlightsFromParser === 'function') {
+                                        window.opener.frames[i].addFlightsFromParser(parsedFlights);
+                                        delivered = true;
+                                        break;
+                                    }
+                                } catch (_) {}
+                            }
+                        }
+                        try {
+                            window.opener.postMessage(payload, window.location.origin);
+                            delivered = true;
+                        } catch (_) {}
+                    }
+                } catch (_) {}
+
+                try {
+                    if (typeof BroadcastChannel !== 'undefined') {
+                        const ch = new BroadcastChannel('invoice_gds_channel');
+                        ch.postMessage(payload);
+                        const localCh = new BroadcastChannel('invoice_local_channel');
+                        localCh.postMessage(payload);
+                        setTimeout(() => { try { ch.close(); localCh.close(); } catch (_) {} }, 300);
+                        delivered = true;
+                    }
+                } catch (_) {}
+
+                try {
+                    localStorage.setItem('__invoice_gds_payload__', JSON.stringify(payload));
+                    delivered = true;
+                } catch (_) {}
+
+                if (delivered) {
+                    setTimeout(() => window.close(), 150);
                 } else {
                     alert('메인 창을 찾을 수 없습니다. 팝업 차단이 활성화되어 있는지 확인해주세요.');
                 }

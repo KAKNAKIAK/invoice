@@ -51,8 +51,7 @@
         className: "tool-frame",
         src: joinPath(props.path),
         title: props.title,
-        loading: "eager",
-        referrerPolicy: "no-referrer"
+        loading: "eager"
       })
     );
   }
@@ -66,9 +65,20 @@
       function onHashChange() {
         setRoute(ensureValidRoute(currentRoute()));
       }
+      function onMessage(ev) {
+        if (ev.origin !== window.location.origin) return;
+        if (ev.data && ev.data.type === "GDS_PARSED_FLIGHTS") {
+          var frame = document.querySelector(".tool-frame");
+          if (frame && frame.contentWindow && ev.source !== frame.contentWindow) {
+            frame.contentWindow.postMessage(ev.data, window.location.origin);
+          }
+        }
+      }
       window.addEventListener("hashchange", onHashChange);
+      window.addEventListener("message", onMessage);
       return function () {
         window.removeEventListener("hashchange", onHashChange);
+        window.removeEventListener("message", onMessage);
       };
     }, []);
 
